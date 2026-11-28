@@ -1,0 +1,45 @@
+name: Fine-tuning offline tests
+on:
+  push:
+    paths:
+      - 'fine-tuning/**'
+      - '.github/workflows/fine-tuning.yml'
+  pull_request:
+    paths:
+      - 'fine-tuning/**'
+      - '.github/workflows/fine-tuning.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Offline unit tests and notebook syntax
+        working-directory: fine-tuning
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m compileall -q .
+          python3 - <<'PY'
+          import ast, json
+          from pathlib import Path
+          for p in Path("colab").glob("*.ipynb"):
+              nb = json.loads(p.read_text())
+              assert nb["nbformat"] == 4
+              for cell in nb["cells"]:
+                  if cell["cell_type"] == "code":
+                      ast.parse("".join(cell["source"]))
+              print(p, "syntax OK")
+          PY
+      - name: TypeScript parser smoke
+        working-directory: fine-tuning
+        run: |
+          python3 -m venv /tmp/ft-data
+          /tmp/ft-data/bin/python -m pip install -r requirements-data.txt
+          /tmp/ft-data/bin/python - <<'PY'
+          from dataset_generator.extractor import extract
+          assert extract("src/a.ts", "export function hello() { return 1; }")[0].name == "hello"
+          assert extract("src/a.js", "function hello() { return 1; }")[0].name == "hello"
+          print("TypeScript and JavaScript parse OK")
+          PY
