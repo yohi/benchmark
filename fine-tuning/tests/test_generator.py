@@ -16,3 +16,7 @@ class GeneratorTests(unittest.TestCase):
                 labels=[r["label"] for r in rows if r["group"]==group]
                 self.assertEqual(len(labels),3)
                 self.assertEqual(labels.count("relevant"),1)
+    def test_cap(self):
+        symbols=[Symbol(f"src/{i}.py",f"unique_{i}_{j}",f"def unique_{i}_{j}(): return {i*10+j}") for i in range(10) for j in range(4)]
+        splits=make_splits(symbols,42,3,max_symbols=2)
+        self.assertTrue(all(len(rows)<=12 for rows in splits.values()))

@@ -23,7 +23,7 @@ def tokens(text):
     return set(re.findall(r"[a-z0-9]+",re.sub(r"([a-z0-9])([A-Z])",r"\1 \2",text).lower()))
 
 
-def make_splits(symbols, seed, candidates, provider=None):
+def make_splits(symbols, seed, candidates, provider=None, max_symbols=200):
     provider=provider or RuleProvider()
     # Remove identical code across the entire corpus; exclude ambiguous names as positives.
     hashes=Counter(digest(normalized(s.text)) for s in symbols)
@@ -40,14 +40,21 @@ def make_splits(symbols, seed, candidates, provider=None):
         pool=[s for path in files for s in by_file[path]]
         names=Counter(s.name.casefold() for s in pool)
         rows=[]
-        for s in pool:
+        norm={s:normalized(s.text) for s in pool}
+        name_tokens={s:tokens(s.name) for s in pool}
+        fingerprints={s:digest(s.text) for s in pool}
+        positives=list(pool)
+        random.Random(f"{seed}:{split}").shuffle(positives)
+        chosen_symbols=0
+        for s in positives:
+            if chosen_symbols>=max_symbols: break
             if names[s.name.casefold()]!=1: continue
-            words=tokens(s.name)
+            words=name_tokens[s]
             negatives=[v for v in pool if v.name.casefold()!=s.name.casefold()
-                       and normalized(v.text) not in normalized(s.text)
-                       and normalized(s.text) not in normalized(v.text)]
-            negatives.sort(key=lambda v:(-len(words & tokens(v.name)),v.path,v.name,digest(v.text)))
+                       and norm[v] not in norm[s] and norm[s] not in norm[v]]
+            negatives.sort(key=lambda v:(-len(words & name_tokens[v]),v.path,v.name,fingerprints[v]))
             if len(negatives)<candidates-1: continue
+            chosen_symbols+=1
             for language,query in provider.queries(s):
                 group=digest(s.path+"\0"+s.name+"\0"+language+"\0"+digest(s.text))
                 chosen=[(s,"relevant")]+[(v,"irrelevant") for v in negatives[:candidates-1]]
@@ -79,17 +86,18 @@ def main():
     p.add_argument("--output",required=True)
     p.add_argument("--candidates",type=int,default=10)
     p.add_argument("--max-files",type=int,default=500)
+    p.add_argument("--max-symbols-per-split",type=int,default=200,help="positive symbols per split before bilingual expansion")
     p.add_argument("--max-chars",type=int,default=4000)
     p.add_argument("--seed",type=int,default=42)
     a=p.parse_args()
-    if not 2<=a.candidates<=50 or not 1<=a.max_files<=5000 or not 20<=a.max_chars<=20000:
+    if not 2<=a.candidates<=50 or not 1<=a.max_files<=5000 or not 20<=a.max_chars<=20000 or not 1<=a.max_symbols_per_split<=2000:
         p.error("invalid bounds")
     if any(not x or x in {".","/"} or x.startswith("/") or ".." in x.split("/") for x in a.include):
         p.error("explicit relative path prefixes required")
     out=Path(a.output)
     if out.exists(): p.error("output already exists")
     commit,symbols=collect(a.repo,a.revision,a.include,a.max_files,a.max_chars)
-    splits=make_splits(symbols,a.seed,a.candidates)
+    splits=make_splits(symbols,a.seed,a.candidates,max_symbols=a.max_symbols_per_split)
     out.mkdir(parents=True,exist_ok=False)
     paths=[]
     for split, rows in splits.items():
@@ -98,7 +106,7 @@ def main():
         paths.append(path)
     evidence=validate(paths)
     manifest={"status":"WEAK_LABELS_NOT_APPROVED","source_commit":commit,"include":a.include,
-              "seed":a.seed,"candidates":a.candidates,"counts":{k:len(v) for k,v in splits.items()},
+              "seed":a.seed,"candidates":a.candidates,"max_symbols_per_split":a.max_symbols_per_split,"counts":{k:len(v) for k,v in splits.items()},
               "groups":{k:len({r["group"] for r in v}) for k,v in splits.items()},
               "sha256":dict(zip(splits,evidence["sha256"])),
               "warning":"Name-derived queries and heuristic negatives; manually inspect labels. No proof of semantic independence or real retrieval quality."}
