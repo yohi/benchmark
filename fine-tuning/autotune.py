@@ -1,0 +1,162 @@
+"""CPU thread/batch tuning. Fresh process per configuration; local model only."""
+import argparse
+import hashlib
+import itertools
+import json
+import math
+import os
+import platform
+import resource
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from lab import load, validate
+from mvp import metrics, pair
+
+
+def percentile(values, q):
+    if not values or not 0 < q <= 1:
+        raise ValueError("invalid percentile")
+    return sorted(values)[math.ceil(len(values)*q)-1]
+
+
+def positive_csv(text):
+    values = sorted(set(int(x) for x in text.split(",")))
+    if not values or min(values) < 1:
+        raise ValueError("positive values required")
+    return values
+
+
+def worker(a):
+    import torch
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification
+    torch.set_num_threads(a.worker_threads)
+    torch.set_num_interop_threads(1)
+    rows = load(a.dataset)
+    tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True, trust_remote_code=False)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        a.model, local_files_only=True, trust_remote_code=False, use_safetensors=True).eval()
+    labels = [model.config.id2label[i] for i in range(model.config.num_labels)]
+    if any(r["label"] not in labels for r in rows):
+        raise ValueError("unknown label")
+    batches = [rows[i:i+a.worker_batch] for i in range(0, len(rows), a.worker_batch)]
+
+    def infer(batch):
+        pairs = [pair(r) for r in batch]
+        enc = tok([p[0] for p in pairs], [p[1] for p in pairs],
+                  padding=True, truncation=True, max_length=a.max_length, return_tensors="pt")
+        return model(**enc).logits.softmax(-1).tolist()
+
+    times, normalized, rounds, scores = [], [], [], []
+    with torch.inference_mode():
+        for i in range(a.warmup):
+            infer(batches[i % len(batches)])
+        cpu_start, wall_start = time.process_time(), time.perf_counter()
+        for _ in range(a.iterations):
+            cycle_start = time.perf_counter()
+            current = []
+            for batch in batches:
+                start = time.perf_counter()
+                current.extend(infer(batch))
+                elapsed = (time.perf_counter()-start)*1000
+                times.append(elapsed)
+                normalized.append(elapsed/len(batch))
+            rounds.append((time.perf_counter()-cycle_start)*1000)
+            scores.append(metrics(rows, current, labels, a.task))
+        wall = time.perf_counter()-wall_start
+        cpu = time.process_time()-cpu_start
+    return dict(threads=a.worker_threads, batch_size=a.worker_batch, actual_threads=torch.get_num_threads(),
+                p50_batch_ms=percentile(times,.5), p95_batch_ms=percentile(times,.95),
+                p99_batch_ms=percentile(times,.99), p50_amortized_ms=percentile(normalized,.5),
+                p95_workload_ms=percentile(rounds,.95), throughput_pairs_s=len(rows)*a.iterations/wall,
+                peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
+                process_cpu_percent=100*cpu/wall, samples=len(times),
+                quality=scores[0], quality_stable=all(s==scores[0] for s in scores))
+
+
+def recommend(results, baseline, max_loss, max_p95, max_rss):
+    eligible = [r for r in results if r.get("quality_stable") and
+                all(r["quality"].get(k, -1) >= v-max_loss for k,v in baseline.items()) and
+                (max_p95 is None or r["p95_workload_ms"] <= max_p95) and
+                (max_rss is None or r["peak_rss_bytes"] <= max_rss)]
+    return min(eligible, key=lambda r:(r["p95_workload_ms"], r["threads"], r["batch_size"])) if eligible else None
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--model", required=True)
+    p.add_argument("--dataset", required=True)
+    p.add_argument("--threads", default="1,2,4,6,8,12,16,24")
+    p.add_argument("--batch-sizes", default="1,4,8,16")
+    p.add_argument("--warmup", type=int, default=5)
+    p.add_argument("--iterations", type=int, default=10, help="complete dataset passes")
+    p.add_argument("--max-length", type=int, default=256)
+    p.add_argument("--task", choices=["ranking","classification"], default="ranking")
+    p.add_argument("--timeout", type=int, default=180, help="seconds per configuration")
+    p.add_argument("--max-quality-loss", type=float, default=0.0)
+    p.add_argument("--max-p95-workload-ms", type=float)
+    p.add_argument("--max-rss-mib", type=int)
+    p.add_argument("--output")
+    p.add_argument("--worker-threads", type=int)
+    p.add_argument("--worker-batch", type=int)
+    a=p.parse_args()
+    if sys.platform != "linux":
+        p.error("Linux only (RSS units)")
+    if min(a.iterations,a.max_length,a.timeout)<1 or a.warmup<1 or not 0<=a.max_quality_loss<=1:
+        p.error("invalid limits")
+    if not Path(a.model).is_dir():
+        p.error("local model directory required")
+    if a.worker_threads is not None:
+        if not a.worker_batch or min(a.worker_threads,a.worker_batch)<1:
+            p.error("invalid worker config")
+        print(json.dumps(worker(a), allow_nan=False))
+        return
+    if not a.output or Path(a.output).exists():
+        p.error("new --output required")
+    validate([a.dataset])
+    affinity=sorted(os.sched_getaffinity(0))
+    threads=positive_csv(a.threads)
+    batches=positive_csv(a.batch_sizes)
+    if max(threads)>len(affinity):
+        p.error("thread count exceeds CPU affinity")
+    configs=list(dict.fromkeys([(1,1)]+list(itertools.product(threads,batches))))
+    results, failures=[],[]
+    for t,b in configs:
+        env=dict(os.environ, OMP_NUM_THREADS=str(t), MKL_NUM_THREADS=str(t), TOKENIZERS_PARALLELISM="false")
+        cmd=[sys.executable,str(Path(__file__).resolve()),"--model",a.model,"--dataset",a.dataset,
+             "--task",a.task,"--max-length",str(a.max_length),"--iterations",str(a.iterations),
+             "--warmup",str(a.warmup),"--worker-threads",str(t),"--worker-batch",str(b)]
+        try:
+            proc=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=a.timeout,check=True)
+            result=json.loads(proc.stdout)
+            results.append(result)
+            print(f"threads={t} batch={b}: p95 workload={result['p95_workload_ms']:.2f}ms",file=sys.stderr)
+        except (subprocess.SubprocessError, ValueError, KeyError) as exc:
+            failures.append(dict(threads=t,batch_size=b,error=type(exc).__name__,
+                                 stderr=(getattr(exc,"stderr","") or "")[-1000:]))
+            if (t,b)==(1,1):
+                break
+    baseline=next((r for r in results if (r["threads"],r["batch_size"])==(1,1)),None)
+    selected=recommend(results,baseline["quality"],a.max_quality_loss,a.max_p95_workload_ms,
+                       a.max_rss_mib*1024**2 if a.max_rss_mib else None) if baseline and baseline["quality_stable"] else None
+    model_files={str(f.relative_to(a.model)):hashlib.sha256(f.read_bytes()).hexdigest()
+                 for f in sorted(Path(a.model).rglob("*")) if f.is_file()}
+    record=dict(status="CANDIDATE" if selected else "NO_RECOMMENDATION",recommended=selected,
+                results=results,failures=failures,hardware=dict(machine=platform.machine(),
+                platform=platform.platform(),affinity=affinity,cpu_model=next((l.split(":",1)[1].strip()
+                for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")),"unknown"),
+                meminfo=Path("/proc/meminfo").read_text().splitlines()[0]),
+                dataset_sha256=hashlib.sha256(Path(a.dataset).read_bytes()).hexdigest(),
+                model_sha256=model_files,parameters=vars(a),selection_metric="p95 complete dataset pass",
+                caveat="Use dev only; single process; workload latency is not per-query latency.")
+    with Path(a.output).open("x",encoding="utf-8") as f:
+        json.dump(record,f,indent=2,allow_nan=False)
+    print(json.dumps(dict(status=record["status"],recommended=selected),indent=2))
+    if not selected:
+        sys.exit(2)
+
+
+if __name__=="__main__":
+    main()
