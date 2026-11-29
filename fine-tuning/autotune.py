@@ -48,7 +48,13 @@ def worker(a):
         pairs = [pair(r) for r in batch]
         enc = tok([p[0] for p in pairs], [p[1] for p in pairs],
                   padding=True, truncation=True, max_length=a.max_length, return_tensors="pt")
-        return model(**enc).logits.softmax(-1).tolist()
+        logits = model(**enc).logits
+        if not torch.isfinite(logits).all().item():
+            raise ValueError("non-finite evaluation logits")
+        values = logits.softmax(-1)
+        if not torch.isfinite(values).all().item():
+            raise ValueError("non-finite evaluation scores")
+        return values.tolist()
 
     times, normalized, rounds, scores = [], [], [], []
     with torch.inference_mode():
