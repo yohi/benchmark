@@ -115,6 +115,41 @@ def publish_record(path, record):
         os.unlink(name)
 
 
+def worker_command(model, dataset, task, max_length, iterations, warmup, threads, batch):
+    paths = []
+    for value, kind in ((model, "model directory"), (dataset, "dataset file")):
+        raw = os.fspath(value)
+        if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+            raise ValueError(f"invalid {kind}")
+        path = Path(raw)
+        if not path.is_absolute():
+            raise ValueError(f"absolute {kind} required")
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"existing {kind} required") from exc
+        if path != resolved:
+            raise ValueError(f"normalized {kind} required")
+        if kind == "model directory" and not resolved.is_dir():
+            raise ValueError("model directory required")
+        if kind == "dataset file" and not resolved.is_file():
+            raise ValueError("dataset file required")
+        paths.append(str(resolved))
+    if task not in {"ranking", "classification"}:
+        raise ValueError("invalid task")
+    if any(type(value) is not int or value < 1
+           for value in (max_length, iterations, warmup, threads, batch)):
+        raise ValueError("positive integer worker parameters required")
+    model_path, dataset_path = paths
+    return [
+        sys.executable, str(Path(__file__).resolve()),
+        "--model", model_path, "--dataset", dataset_path, "--task", task,
+        "--max-length", str(max_length), "--iterations", str(iterations),
+        "--warmup", str(warmup), "--worker-threads", str(threads),
+        "--worker-batch", str(batch),
+    ]
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--model", required=True)
@@ -164,11 +199,10 @@ def main():
     for t,b in configs:
         print(f"[START] threads={t} batch={b}", file=sys.stderr, flush=True)
         env=dict(os.environ, OMP_NUM_THREADS=str(t), MKL_NUM_THREADS=str(t), TOKENIZERS_PARALLELISM="false")
-        cmd=[sys.executable,str(Path(__file__).resolve()),"--model",a.model,"--dataset",a.dataset,
-             "--task",a.task,"--max-length",str(a.max_length),"--iterations",str(a.iterations),
-             "--warmup",str(a.warmup),"--worker-threads",str(t),"--worker-batch",str(b)]
+        cmd=worker_command(a.model,a.dataset,a.task,a.max_length,a.iterations,a.warmup,t,b)
         try:
-            proc=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=a.timeout,check=True)
+            proc=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=a.timeout,check=True,
+                                shell=False)
             result=json.loads(proc.stdout)
             results.append(result)
             print(f"threads={t} batch={b}: p95 workload={result['p95_workload_ms']:.2f}ms",file=sys.stderr)

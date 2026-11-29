@@ -3,9 +3,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from local_paths import existing_directory, existing_file, model_directory, new_output, relative_source_path, write_new_text
-from dataset_generator.extractor import collect
+from dataset_generator.extractor import collect, git as extractor_git
 from real_search.benchmark import source_reader
 
 
@@ -63,6 +64,21 @@ class LocalPathTests(unittest.TestCase):
 
 
 class GitInputTests(unittest.TestCase):
+    def test_control_char_revision_is_rejected_before_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch("dataset_generator.extractor.subprocess.run") as run:
+                run.return_value.stdout = b"not-a-commit\n"
+                with self.assertRaises(ValueError):
+                    collect(d, "HEAD\n--upload-pack=malicious", [], 1, 1000)
+                run.assert_not_called()
+
+    def test_git_rejects_unsupported_operation_before_spawning(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch("dataset_generator.extractor.subprocess.run") as run:
+                with self.assertRaises(ValueError):
+                    extractor_git(Path(d), "status", "--short")
+                run.assert_not_called()
+
     def test_literal_blob_and_revision_boundary(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -75,6 +91,15 @@ class GitInputTests(unittest.TestCase):
             git("add", "--", "a.py", "b.py", "alias.py")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
             revision = git("rev-parse", "HEAD").strip()
+            for name in ("_feature", "feature+urgent", "feature@urgent"):
+                git("update-ref", f"refs/heads/{name}", revision)
+                with self.subTest(ref=name):
+                    try:
+                        commit, symbols = collect(root, name, ["a.py"], 10, 1000)
+                    except ValueError as exc:
+                        self.fail(f"valid Git ref {name!r} was rejected: {exc}")
+                    self.assertEqual(commit, revision)
+                    self.assertTrue(any(symbol.name == "hello" for symbol in symbols))
             read = source_reader(root, revision)
             self.assertIn("return 123", read("a.py"))
             for path in ("*.py", ":(glob)a.py", "alias.py", "../a.py"):

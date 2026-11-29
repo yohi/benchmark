@@ -12,8 +12,45 @@ class Symbol:
     text: str
 
 
-def git(repo,*args):
-    return subprocess.run(["git","-C",str(repo),*args],check=True,capture_output=True,timeout=60).stdout
+def valid_revision(value):
+    if (not isinstance(value, str) or not value or value.startswith("-")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in value)):
+        return False
+    match = re.fullmatch(r"([^~^]+)((?:[~^][0-9]*)*)", value)
+    if not match:
+        return False
+    base, suffix = match.groups()
+    if (not base or base == "@" or base.startswith("/") or base.endswith(("/", "."))
+            or ".." in base or "//" in base or "@{" in base
+            or any(char in base for char in "~^:?*[\\")
+            or any(part.startswith(".") or part.endswith(".") or part.lower().endswith(".lock")
+                   for part in base.split("/"))):
+        return False
+    return True
+
+
+def git(repo, operation, value):
+    if operation == "resolve":
+        if not valid_revision(value):
+            raise ValueError("invalid Git revision")
+        args = ["rev-parse", "--verify", "--end-of-options", value + "^{commit}"]
+    elif operation == "tree":
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise ValueError("invalid Git commit ID")
+        args = ["ls-tree", "-r", "-z", "-l", value]
+    elif operation == "blob":
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise ValueError("invalid Git blob ID")
+        args = ["cat-file", "blob", value]
+    else:
+        raise ValueError("unsupported Git operation")
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        timeout=60,
+        shell=False,
+    ).stdout
 
 
 def extract(path, text):
@@ -53,12 +90,10 @@ def extract(path, text):
 
 def collect(repo, revision, prefixes, max_files, max_chars):
     repo=existing_directory(repo)
-    if not revision or revision.startswith("-") or "\x00" in revision:
-        raise ValueError("invalid Git revision")
-    commit=git(repo,"rev-parse","--verify","--end-of-options",revision+"^{commit}").decode().strip()
+    commit=git(repo,"resolve",revision).decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}",commit):
         raise ValueError("unexpected commit ID")
-    entries=git(repo,"ls-tree","-r","-z","-l",commit).split(b"\0")
+    entries=git(repo,"tree",commit).split(b"\0")
     result=[]
     selected=0
     for entry in entries:
@@ -75,6 +110,6 @@ def collect(repo, revision, prefixes, max_files, max_chars):
             continue
         selected+=1
         if selected>max_files: break
-        text=git(repo,"cat-file","blob",sha).decode("utf-8",errors="strict")
+        text=git(repo,"blob",sha).decode("utf-8",errors="strict")
         result.extend(s for s in extract(path,text) if 20<=len(s.text)<=max_chars)
     return commit,result
