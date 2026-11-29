@@ -80,7 +80,7 @@ python -m real_search.onnx_tune quantize \
 jq '.settings.coverage' artifacts/bge-onnx-int8-folded/conversion.json
 ```
 
-fold前後の合成入力parity成功、量子化可能な定数行列演算の全出力について対応する一意なINT8重み付き行列演算を検証、動的行列演算の出力維持。1件でも不足なら完了receiptを発行せず停止。適用率は行列演算ノードの代理指標であり全モデルのパラメータ量子化率ではない。埋め込み等はFP32。元グラフの実機B-3変換は未実行。
+fold前後の合成入力parity成功、量子化可能な定数行列演算の全出力について対応する一意なINT8重み付き行列演算を検証、動的行列演算の出力維持。1件でも不足なら完了receiptを発行せず停止。適用率は行列演算ノードの代理指標であり全モデルのパラメータ量子化率ではない。埋め込み等はFP32。Owner実機B-3変換は成功（144 fold、146/146 coverage、動的48維持、合成FP32 logit差0）。
 
 ```bash
 export NEXUS_BENCH_ROOT="$HOME/program/private/nexus-reranker-bench"
@@ -99,3 +99,25 @@ jq '{status,target_met,baseline_ranks_match_stage_a,failures,recommended:(.recom
 ```
 
 B-3は一度の限定実証。目標未達の場合はCPU最適化を終了し蒸留の要否をOwnerが判断する。追加設定探索・学習・統合を自動開始しない。
+
+## 5. B-3最終測定 — INT8のみ（承認済み）
+
+通常compareはPyTorch基準測定で300秒/600秒の2回タイムアウト。再実行せず、完了済みStage A/B JSONを使用する。旧FP32のグラフidentityはStage B receiptから照合し、folded FP32・INT8の実ファイルhash、receipt、グラフcoverage、固定capture/ソースを検証。旧FP32ファイルを再ロード・再測定しない。既存JSONを信頼するローカルOwner境界であり、外部署名はない。
+
+```bash
+export NEXUS_BENCH_ROOT="$HOME/program/private/nexus-reranker-bench"
+python -m real_search.onnx_int8_only \
+  --repo "$NEXUS_BENCH_ROOT" \
+  --capture runs/nexus-real-capture.json \
+  --stage-a runs/bge-cpu-tune.json \
+  --stage-b runs/bge-onnx-tune.json \
+  --model artifacts/bge-reranker-v2-m3 \
+  --fp32 artifacts/bge-onnx-fp32-folded \
+  --int8 artifacts/bge-onnx-int8-folded \
+  --timeout 600 \
+  --output runs/bge-int8-final.json
+
+jq '{status,latency_target_met,quality_preserved,quality_against,target_met,failures,new_result:(.new_result | if . then {backend,threads,batch_size,summary,peak_rss_bytes} else null end),historical:[.historical_references | to_entries[] | {name:.key,summary:.value.summary}]}' runs/bge-int8-final.json
+```
+
+固定16:1、1回、同じ30問600候補、max_length256。INT8の追加p95と既存品質指標を別々に判定。target_metは両方成立時のみtrue、測定失敗ならnull（未判定）。過去速度は異なる負荷条件の参考値で、同時比較ではない。実行前後のloadavg/PSIは参考スナップショット。失敗でも再変換・再量子化・基準再測定を行わない。ここでP1を終了しOwnerが判断する。既存サービス停止、GPU、学習、Nexus変更なし。
