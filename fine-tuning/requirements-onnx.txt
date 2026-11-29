@@ -1,0 +1,4 @@
+# Optional Stage B only. Install into the existing ML venv; do not upgrade Torch.
+onnx>=1.18,<2
+onnxscript>=0.4,<1
+onnxruntime>=1.22,<2

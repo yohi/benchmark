@@ -28,4 +28,4 @@ CPU affinity 16以上が必要。各設定別プロセス、全30問、1問の20
 
 再測定baselineに対してMRR/nDCG/Recallが低下しない設定のうちp95最小を推薦候補とする。500msは暫定目安。比較は既知の30問による調整であり独立採用評価ではない。baselineが過去の品質と異なる場合は原因を確認してから判断する。p95の再現性、並行負荷、実環境での採用判断は別途。
 
-目標達成ならONNX/INT8を省略可能。未達ならStage B（ONNX Runtime / INT8、同一モデル・候補・品質基準）を検討する。Stage Bは未実装・未実行。追加依存関係や変換はOwner判断後に限定実施する。自動統合、蒸留、GPU学習は行わない。
+目標達成ならONNX/INT8を省略可能。未達ならStage B（ONNX Runtime / INT8、同一モデル・候補・品質基準）を検討する。Stage A実測は [結果](../results/bge-cpu-stage-a-20261129.md) に記録。Owner承認済みStage Bの実行手順は [ONNX_TUNING.md](ONNX_TUNING.md)。実機変換・比較は未実施。自動統合、蒸留、GPU学習は行わない。
