@@ -10,6 +10,7 @@ import tempfile
 import shutil
 from pathlib import Path
 from lab import load, validate
+from local_paths import existing_file, model_directory, new_output, write_new_text
 
 
 def metrics(rows, scores, labels, task):
@@ -56,17 +57,15 @@ def progress(stage, step, total, started, extra=""):
 
 
 def save_checkpoint(model, tokenizer, directory, epoch):
-    target = directory / f"epoch-{epoch:03d}"
-    if target.exists():
-        raise FileExistsError(target)
+    target = new_output(directory / f"epoch-{epoch:03d}")
     temp = Path(tempfile.mkdtemp(prefix=".partial-", dir=directory))
     try:
         model.save_pretrained(temp, safe_serialization=True)
         tokenizer.save_pretrained(temp)
-        (temp/"checkpoint.json").write_text(json.dumps({
+        write_new_text(temp/"checkpoint.json", json.dumps({
             "epoch":epoch,"status":"WEIGHTS_ONLY_NOT_ADOPTED",
             "optimizer_state_saved":False
-        }),encoding="utf-8")
+        }))
         temp.rename(target)
     except BaseException:
         shutil.rmtree(temp, ignore_errors=True)
@@ -102,13 +101,20 @@ def main():
         p.error("train requires all splits, model revision and new output directory")
     if a.local_only and not Path(a.model).is_dir():
         p.error("--local-only requires existing model directory")
-    checkpoint_dir = Path(a.checkpoint_dir).resolve() if a.checkpoint_dir else None
+    checkpoint_dir = new_output(a.checkpoint_dir) if a.checkpoint_dir else None
     if checkpoint_dir:
         if a.command != "train" or checkpoint_dir.exists():
             p.error("checkpoint directory must be new and used only for train")
-        output_dir=Path(a.output).resolve()
+        output_dir=new_output(a.output)
         if checkpoint_dir == output_dir or checkpoint_dir in output_dir.parents or output_dir in checkpoint_dir.parents:
             p.error("checkpoint directory and final model must be separate")
+    if a.command == "train":
+        a.output = str(new_output(a.output))
+        a.train, a.dev, a.test = (str(existing_file(p)) for p in (a.train, a.dev, a.test))
+    elif a.command == "evaluate" and a.test:
+        a.test = str(existing_file(a.test))
+    if Path(a.model).is_dir():
+        a.model = str(model_directory(a.model))
     print("[setup] importing PyTorch and Transformers", file=sys.stderr, flush=True)
     import torch
     import transformers
@@ -220,7 +226,7 @@ def main():
                 save_checkpoint(model,tokenizer,checkpoint_dir,epoch)
         after = report(dev,"dev-after")
         print("[save] final model",file=sys.stderr,flush=True)
-        out = Path(a.output)
+        out = new_output(a.output)
         out.mkdir(parents=True, exist_ok=False)
         model.save_pretrained(out, safe_serialization=True)
         tokenizer.save_pretrained(out)
@@ -232,7 +238,7 @@ def main():
                     "torch":torch.__version__, "transformers":transformers.__version__,
                     "artifact_sha256":{f.name:hashlib.sha256(f.read_bytes()).hexdigest()
                                        for f in out.iterdir() if f.is_file()}}
-        (out/"manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        write_new_text(out/"manifest.json", json.dumps(manifest, indent=2))
         print(json.dumps(manifest, indent=2))
     elif a.command == "evaluate":
         if not a.test:

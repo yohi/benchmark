@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from lab import load, validate
 from mvp import metrics, pair
+from local_paths import existing_file, model_directory, new_output
 
 
 def percentile(values, q):
@@ -102,7 +103,7 @@ def failure_record(t, b, exc):
 def publish_record(path, record):
     # Serialize first, then publish a complete file without overwriting another run.
     payload = json.dumps(record, indent=2, allow_nan=False) + "\n"
-    path = Path(path)
+    path = new_output(path)
     fd, name = tempfile.mkstemp(prefix=".autotune-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -136,15 +137,22 @@ def main():
         p.error("Linux only (RSS units)")
     if min(a.iterations,a.max_length,a.timeout)<1 or a.warmup<1 or not 0<=a.max_quality_loss<=1:
         p.error("invalid limits")
-    if not Path(a.model).is_dir():
-        p.error("local model directory required")
+    try:
+        a.model = str(model_directory(a.model))
+        a.dataset = str(existing_file(a.dataset))
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     if a.worker_threads is not None:
         if not a.worker_batch or min(a.worker_threads,a.worker_batch)<1:
             p.error("invalid worker config")
         print(json.dumps(worker(a), allow_nan=False))
         return
-    if not a.output or Path(a.output).exists():
+    if not a.output:
         p.error("new --output required")
+    try:
+        a.output = str(new_output(a.output))
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     validate([a.dataset])
     affinity=sorted(os.sched_getaffinity(0))
     threads=positive_csv(a.threads)

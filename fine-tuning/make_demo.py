@@ -1,12 +1,12 @@
 """Synthetic plumbing fixture, not evidence of generalization."""
 import argparse
 import json
-from pathlib import Path
+from local_paths import new_output, write_new_text
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("output")
-    out = Path(p.parse_args().output)
+    out = new_output(p.parse_args().output)
     out.mkdir(parents=True, exist_ok=False)
     topics = [("session", "close"), ("token", "refresh"), ("file", "read"),
               ("cache", "evict"), ("database", "connect"), ("queue", "drain"),
@@ -20,6 +20,6 @@ def main():
                 (f"def {verb}_unrelated(): pass", "irrelevant")]):
                 rows.append({"id":f"{noun}-{n}", "group":noun,
                              "input":{"query":f"{verb} the {noun}", "candidate":code}, "label":label})
-        (out/f"{split}.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows), encoding="utf-8")
+        write_new_text(out/f"{split}.jsonl", "".join(json.dumps(r)+"\n" for r in rows))
 if __name__ == "__main__":
     main()

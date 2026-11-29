@@ -3,6 +3,7 @@ import ast
 import re
 import subprocess
 from dataclasses import dataclass
+from local_paths import existing_directory
 
 @dataclass(frozen=True)
 class Symbol:
@@ -51,7 +52,10 @@ def extract(path, text):
 
 
 def collect(repo, revision, prefixes, max_files, max_chars):
-    commit=git(repo,"rev-parse","--verify",revision+"^{commit}").decode().strip()
+    repo=existing_directory(repo)
+    if not revision or revision.startswith("-") or "\x00" in revision:
+        raise ValueError("invalid Git revision")
+    commit=git(repo,"rev-parse","--verify","--end-of-options",revision+"^{commit}").decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}",commit):
         raise ValueError("unexpected commit ID")
     entries=git(repo,"ls-tree","-r","-z","-l",commit).split(b"\0")

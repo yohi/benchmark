@@ -2,11 +2,11 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from local_paths import existing_file
 
 
 def load(path):
-    rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [json.loads(line) for line in existing_file(path).read_text(encoding="utf-8").splitlines() if line.strip()]
     if not rows or any(not isinstance(r, dict) for r in rows):
         raise ValueError("expected nonempty JSONL objects")
     return rows
@@ -30,7 +30,7 @@ def validate(paths):
                 current[key].add(value)
         for key in seen:
             seen[key].update(current[key])
-    return {"status": "VALIDATED", "sha256": [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths]}
+    return {"status": "VALIDATED", "sha256": [hashlib.sha256(existing_file(p).read_bytes()).hexdigest() for p in paths]}
 
 
 def evaluate(dataset, predictions):

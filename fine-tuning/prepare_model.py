@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
+from local_paths import new_output, model_directory
 
 def main():
     p=argparse.ArgumentParser()
@@ -29,15 +29,15 @@ def main():
         return
     if not a.output or not re.fullmatch(r"[0-9a-f]{40}",a.revision or ""):
         p.error("download requires output and full revision")
-    out=Path(a.output)
-    if out.exists():
-        p.error("new download directory required")
+    out=new_output(a.output)
+    out.mkdir(parents=True, exist_ok=False)
     print("[download] fetching config, tokenizer and model.safetensors",file=sys.stderr,flush=True)
     snapshot_download(repo_id=a.model,revision=a.revision,local_dir=out,token=False,
                       allow_patterns=["config.json","model.safetensors","tokenizer.json",
                                       "tokenizer_config.json","vocab.txt","special_tokens_map.json",
                                       "added_tokens.json","README.md"],
                       max_workers=2,etag_timeout=15)
+    model_directory(out)
     for name in ("config.json","model.safetensors"):
         if not (out/name).is_file() or (out/name).stat().st_size==0:
             raise ValueError(f"missing {name}")

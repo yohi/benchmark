@@ -5,7 +5,9 @@ import http.client
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import re
+from local_paths import existing_file, existing_directory, model_directory, new_output, relative_source_path
 import statistics
 import subprocess
 import sys
@@ -19,12 +21,12 @@ TOKENIZER_SHA = "d171a15df0bf95ecfb8dc022de30d68e5c911bd6b87a2a8d88df90e3a8180ed
 
 
 def digest(path):
-    with Path(path).open("rb") as f:
+    with existing_file(path).open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], check=True,
+    return subprocess.run(["git", "--literal-pathspecs", "-C", str(root), *args], check=True,
                           capture_output=True, text=True, timeout=30).stdout
 
 
@@ -36,16 +38,17 @@ def verify_repo(root, revision):
 
 
 def source_reader(root, revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("fixed Git commit required")
     cache = {}
     def read(path):
-        p = PurePosixPath(path)
-        if p.is_absolute() or ".." in p.parts or not p.parts or str(p) != path:
-            raise ValueError("invalid repository-relative path")
+        relative_source_path(path)
         if path not in cache:
-            entry = git(root, "ls-tree", revision, "--", path).strip()
-            if not entry or "\n" in entry or not entry.startswith(("100644 blob ", "100755 blob ")):
+            entry = git(root, "ls-tree", "-z", revision, "--", path)
+            match = re.fullmatch(r"(100644|100755) blob ([0-9a-f]{40})\t([^\x00]+)\x00", entry)
+            if not match or match.group(3) != path:
                 raise ValueError(f"not a tracked ordinary source file: {path}")
-            cache[path] = git(root, "show", f"{revision}:{path}")
+            cache[path] = git(root, "cat-file", "blob", match.group(2))
         return cache[path]
     return read
 
@@ -136,7 +139,7 @@ def publish(path, obj):
     text = json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False)
     # Files are local private run artifacts; never overwrite prior evidence.
     import tempfile
-    path = Path(path)
+    path = new_output(path)
     fd, temp = tempfile.mkstemp(prefix=".real-search-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -149,7 +152,7 @@ def publish(path, obj):
 
 
 def capture(a, data):
-    root = Path(a.repo).resolve()
+    root = existing_directory(a.repo)
     verify_repo(root, data["source_commit"])
     read = source_reader(root, data["source_commit"])
     regenerate_imports = regenerated_import_reader(root)
@@ -191,9 +194,7 @@ def stable_order(candidates, scores):
 
 
 def model_identity(path):
-    path = Path(path)
-    if not path.is_dir():
-        raise ValueError("model must already exist locally")
+    path = model_directory(path)
     return {str(f.relative_to(path)):digest(f) for f in sorted(path.rglob("*"))
             if f.is_file() and ".cache" not in f.relative_to(path).parts}
 
@@ -230,11 +231,11 @@ def scorer(path, generic, threads, batch, max_length):
 def compare(a, data):
     if a.threads < 1 or a.batch_size < 1 or a.max_length < 1:
         raise ValueError("positive runtime parameters required")
-    root=Path(a.repo).resolve()
+    root=existing_directory(a.repo)
     verify_repo(root,data["source_commit"])
     read=source_reader(root,data["source_commit"])
     regenerate_imports=regenerated_import_reader(root)
-    capture_data=json.loads(Path(a.capture).read_text(encoding="utf-8"))
+    capture_data=json.loads(existing_file(a.capture).read_text(encoding="utf-8"))
     cases=data["cases"]
     queries=capture_data["queries"]
     if (capture_data.get("schema") != 1 or
@@ -244,6 +245,7 @@ def compare(a, data):
         raise ValueError("capture identity mismatch")
     for q in queries:
         q["candidates"]=normalize_candidates(q["candidates"],root,read,regenerate_imports)
+    a.custom_model=str(model_directory(a.custom_model))
     custom=model_identity(a.custom_model)
     if custom.get("model.safetensors") != MODEL_SHA or custom.get("tokenizer.json") != TOKENIZER_SHA:
         raise ValueError("custom model/tokenizer differs from fixed v1")
@@ -258,6 +260,7 @@ def compare(a, data):
                    "incremental_ms":[]}}
     identities={"custom":custom}
     if a.generic_model:
+        a.generic_model=str(model_directory(a.generic_model))
         identities["generic_bge"]=model_identity(a.generic_model)
     specs=[("custom",a.custom_model,False)]
     if a.generic_model:
@@ -326,8 +329,10 @@ def main():
     r.add_argument("--max-length",type=int,default=256)
     r.add_argument("--output",required=True)
     a=p.parse_args()
-    if Path(a.output).exists():
-        p.error("new output required")
+    try:
+        a.output=str(new_output(a.output))
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     data=load_cases()
     if a.command=="capture":
         if not 1<=a.port<=65535 or not 0<a.timeout<=300 or not a.runtime_attestation.strip():

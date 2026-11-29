@@ -5,10 +5,10 @@ import json
 import random
 import re
 from collections import Counter,defaultdict
-from pathlib import Path
 from .extractor import collect
 from .query_generator import RuleProvider
 from lab import validate
+from local_paths import new_output, write_new_text
 
 
 def digest(text):
@@ -94,15 +94,14 @@ def main():
         p.error("invalid bounds")
     if any(not x or x in {".","/"} or x.startswith("/") or ".." in x.split("/") for x in a.include):
         p.error("explicit relative path prefixes required")
-    out=Path(a.output)
-    if out.exists(): p.error("output already exists")
+    out=new_output(a.output)
     commit,symbols=collect(a.repo,a.revision,a.include,a.max_files,a.max_chars)
     splits=make_splits(symbols,a.seed,a.candidates,max_symbols=a.max_symbols_per_split)
     out.mkdir(parents=True,exist_ok=False)
     paths=[]
     for split, rows in splits.items():
         path=out/f"{split}.jsonl"
-        path.write_text("".join(json.dumps(r,ensure_ascii=False)+"\n" for r in rows),encoding="utf-8")
+        write_new_text(path, "".join(json.dumps(r,ensure_ascii=False)+"\n" for r in rows))
         paths.append(path)
     evidence=validate(paths)
     manifest={"status":"WEAK_LABELS_NOT_APPROVED","source_commit":commit,"include":a.include,
@@ -110,7 +109,7 @@ def main():
               "groups":{k:len({r["group"] for r in v}) for k,v in splits.items()},
               "sha256":dict(zip(splits,evidence["sha256"])),
               "warning":"Name-derived queries and heuristic negatives; manually inspect labels. No proof of semantic independence or real retrieval quality."}
-    (out/"dataset-manifest.json").write_text(json.dumps(manifest,indent=2),encoding="utf-8")
+    write_new_text(out/"dataset-manifest.json", json.dumps(manifest,indent=2))
     print(json.dumps(manifest,indent=2))
 
 
