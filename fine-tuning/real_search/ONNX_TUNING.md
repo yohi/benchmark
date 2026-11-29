@@ -59,3 +59,43 @@ PyTorch 16:1を新規測定し、Stage Aと根拠順位が一致しない場合�
 既知30問による調整であって採用判定ではない。500ms未達ならOwner判断で蒸留等を検討し、追加タスクを自動起動しない。元のモデルや固定候補、出力JSON、ONNXデータはGitへ登録しない。
 
 参考: [PyTorch ONNX export](https://docs.pytorch.org/docs/stable/onnx)、[ONNX Runtime quantization](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html)、[ONNX external data](https://onnx.ai/onnx/repo-docs/ExternalData.html)。
+
+## 4. Stage B-3 — 定数Transposeの限定fold（Owner実機でB-2が2ノードのみと判明）
+
+元のFP32とINT8を保持し、再exportはしない。FP32の192 MatMulは全てTranspose経由、2 Gemmだけが直接initializer。定数のrank-2 FLOAT重みのtransposeだけを事前計算し、動的Attentionのtransposeを残す。既存外部データをコピーして新しい転置重みsidecarを追加するため、中間FP32は元より大きくなる。元重みの未参照initializerを除くが元sidecarの未参照バイトは残る。単一protobufに重みを埋め込まない。
+
+```bash
+python -m real_search.onnx_tune fold \
+  --model artifacts/bge-reranker-v2-m3 \
+  --fp32 artifacts/bge-onnx-fp32 \
+  --output artifacts/bge-onnx-fp32-folded
+
+jq '.settings | {folded_transposes,constant_matrix_targets,dynamic_matrix_nodes,synthetic_parity,synthetic_max_abs_logit_diff}' artifacts/bge-onnx-fp32-folded/conversion.json
+
+python -m real_search.onnx_tune quantize \
+  --model artifacts/bge-reranker-v2-m3 \
+  --fp32 artifacts/bge-onnx-fp32-folded \
+  --output artifacts/bge-onnx-int8-folded
+
+jq '.settings.coverage' artifacts/bge-onnx-int8-folded/conversion.json
+```
+
+fold前後の合成入力parity成功、量子化可能な定数行列演算の全出力について対応する一意なINT8重み付き行列演算を検証、動的行列演算の出力維持。1件でも不足なら完了receiptを発行せず停止。適用率は行列演算ノードの代理指標であり全モデルのパラメータ量子化率ではない。埋め込み等はFP32。元グラフの実機B-3変換は未実行。
+
+```bash
+export NEXUS_BENCH_ROOT="$HOME/program/private/nexus-reranker-bench"
+python -m real_search.onnx_tune compare \
+  --repo "$NEXUS_BENCH_ROOT" \
+  --capture runs/nexus-real-capture.json \
+  --stage-a runs/bge-cpu-tune.json \
+  --model artifacts/bge-reranker-v2-m3 \
+  --fp32 artifacts/bge-onnx-fp32-folded \
+  --int8 artifacts/bge-onnx-int8-folded \
+  --configs 16:1,16:4 \
+  --timeout 300 \
+  --output runs/bge-onnx-folded-tune.json
+
+jq '{status,target_met,baseline_ranks_match_stage_a,failures,recommended:(.recommended | if . then {backend,threads,batch_size,summary,peak_rss_bytes} else null end),results:[.results[] | {backend,threads,batch_size,summary,peak_rss_bytes}]}' runs/bge-onnx-folded-tune.json
+```
+
+B-3は一度の限定実証。目標未達の場合はCPU最適化を終了し蒸留の要否をOwnerが判断する。追加設定探索・学習・統合を自動開始しない。

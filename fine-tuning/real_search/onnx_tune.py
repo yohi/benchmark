@@ -13,6 +13,7 @@ import time
 from local_paths import existing_directory, existing_file, model_directory, new_output
 from real_search.benchmark import CASE_FILE, digest, first_rank, model_identity, publish, stable_order, verify_repo
 from real_search.cpu_tune import BASELINE, MAX_PAYLOAD, choose, load_workload, run_worker, summarize, validate_result
+from real_search.onnx_fold import fold_transposes, coverage, statistics
 
 GRAPH = "model.onnx"
 RECEIPT = "conversion.json"
@@ -192,6 +193,40 @@ def finish_conversion(out, backend, source_id, settings):
                       "settings": settings}, indent=2, allow_nan=False))
 
 
+def fold_fp32(model, fp32, output):
+    import numpy as np
+    source_id = model_identity(model)
+    prior = read_conversion(fp32, source_id, "ort_fp32")
+    out = disjoint_output(output, model, fp32)
+    out.mkdir(parents=True, exist_ok=False)
+    proto = validate_graph(fp32)
+    before = statistics(proto)
+    print("[fold] materialize rank-2 constant Transpose weights", file=sys.stderr, flush=True)
+    stats = fold_transposes(proto, fp32, out)
+    validate_graph(out)
+    tokenizer = load_tokenizer(model)
+    threads = min(16, len(os.sched_getaffinity(0)))
+    inputs = list(smoke_inputs(tokenizer, "np"))
+    original = session_for(fp32, threads)
+    expected = [original.run(["logits"], {k: enc[k] for k in INPUTS})[0] for enc, _ in inputs]
+    del original
+    folded = session_for(out, threads)
+    max_diff = 0.0
+    for (enc, n), want in zip(inputs, expected):
+        got = folded.run(["logits"], {k: enc[k] for k in INPUTS})[0]
+        checked_logits(want, n)
+        checked_logits(got, n)
+        max_diff = max(max_diff, float(np.max(np.abs(want-got))))
+        if not np.allclose(want, got, rtol=1e-3, atol=1e-3):
+            raise ValueError("folded FP32 synthetic parity failed")
+    if model_identity(model) != source_id or graph_identity(fp32) != prior["graph_sha256"]:
+        raise ValueError("folding input changed")
+    finish_conversion(out, "ort_fp32", source_id,
+                      {"method": "constant_transpose_folding", "original_fp32_graph_sha256": prior["graph_sha256"],
+                       "synthetic_parity": True, "synthetic_max_abs_logit_diff": max_diff,
+                       "original_statistics": before, **stats})
+
+
 def quantize_int8(model, fp32, output):
     from onnxruntime.quantization import quantize_dynamic, QuantType
     source_id = model_identity(model)
@@ -208,6 +243,12 @@ def quantize_int8(model, fp32, output):
                 for n in proto.graph.node)
     if not count:
         raise ValueError("no quantized matrix multiplication found")
+    coverage_report = None
+    if fp32_receipt["settings"].get("method") == "constant_transpose_folding":
+        coverage_report = coverage(validate_graph(fp32), proto)
+        print(json.dumps({"coverage": coverage_report}, indent=2), file=sys.stderr, flush=True)
+        if not coverage_report["complete"]:
+            raise ValueError("constant matrix INT8 coverage gate failed")
     tokenizer = load_tokenizer(model)
     session = session_for(out, min(16, len(os.sched_getaffinity(0))))
     for enc, n in smoke_inputs(tokenizer, "np"):
@@ -218,7 +259,7 @@ def quantize_int8(model, fp32, output):
                       {"quantization": "dynamic_U8S8_per_channel", "ops": ["MatMul", "Gemm"],
                        "constant_weight_only": True, "quantized_matmul_nodes": count,
                        "fp32_graph_sha256": fp32_receipt["graph_sha256"],
-                       "synthetic_finite_shape_check": True})
+                       "synthetic_finite_shape_check": True, "coverage": coverage_report})
 
 
 def run_ort_worker(payload):
@@ -388,7 +429,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("export", "quantize", "compare"):
+    for name in ("export", "fold", "quantize", "compare"):
         p = sub.add_parser(name)
         p.add_argument("--model", required=True)
         p.add_argument("--output", required=True)
@@ -403,6 +444,8 @@ def main():
     model = model_directory(args.model)
     if args.command == "export":
         export_fp32(model, args.output)
+    elif args.command == "fold":
+        fold_fp32(model, model_directory(args.fp32), args.output)
     elif args.command == "quantize":
         quantize_int8(model, model_directory(args.fp32), args.output)
     else:
