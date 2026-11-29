@@ -23,7 +23,7 @@ python -m real_search.onnx_tune export \
   --output artifacts/bge-onnx-fp32
 ```
 
-PyTorch dynamo exporter、opset 18、動的batch/sequence、外部データ形式。2GiB超の重みを単一protobufへ埋め込まない。合成入力でbatch 1/2・可変長・256 truncationの形状、有限値、PyTorchとの数値一致（rtol/atol=1e-3）を確認。変換は未実証のためexporter/runtime互換性問題の可能性がある。正常終了とconversion.jsonの生成を確認してから次へ。
+PyTorch dynamo exporter、opset 18、動的batch/sequence、外部データ形式。2GiB超の重みを単一protobufへ埋め込まない。合成入力でbatch 1/2・可変長・256 truncationの形状、有限値、PyTorchとの数値一致（rtol/atol=1e-3）を確認。Ownerの既存BGE実機変換は成功済み（詳細は実験記録）。別環境ではexporter/runtime互換性問題の可能性がある。正常終了とconversion.jsonの生成を確認してから次へ。
 
 ## 2. 動的INT8
 
@@ -121,3 +121,7 @@ jq '{status,latency_target_met,quality_preserved,quality_against,target_met,fail
 ```
 
 固定16:1、1回、同じ30問600候補、max_length256。INT8の追加p95と既存品質指標を別々に判定。target_metは両方成立時のみtrue、測定失敗ならnull（未判定）。過去速度は異なる負荷条件の参考値で、同時比較ではない。実行前後のloadavg/PSIは参考スナップショット。失敗でも再変換・再量子化・基準再測定を行わない。ここでP1を終了しOwnerが判断する。既存サービス停止、GPU、学習、Nexus変更なし。
+
+## 6. P1最終結果（2026-11-29 JST）
+
+最終INT8単独測定は正常終了、失敗0。p95 1331.912ms、MRR 0.24756410256410258、nDCG@5 0.29073882444494914、Recall@5 13/30、Anchor Hit@20 14/30。500ms・品質低下ゼロとも未達。P1実験は終了、採用なし。上記コマンドは再現用の参照であり、既存成果物を再生成する必要はない。[最終実験記録](../results/bge-onnx-stage-b-20261129.md)。追加探索・学習・統合はOwner判断待ち。
