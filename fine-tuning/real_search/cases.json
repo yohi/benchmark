@@ -1,0 +1,217 @@
+{
+  "schema": 1,
+  "status": "CURATED_ANCHOR_PROXY_NOT_INDEPENDENT",
+  "source_commit": "cb8d613eecee3986e9c07c02221ad994de2614e4",
+  "cases": [
+    {
+      "id": "Q01",
+      "query": "意味検索と文字列検索を同時に開始する場所を知りたい",
+      "path": "src/search/orchestrator.ts",
+      "anchor": "const [semanticResult, grepResult] = await Promise.allSettled([",
+      "line": 45
+    },
+    {
+      "id": "Q02",
+      "query": "意味検索と文字列検索の両方が失敗したらどう扱うか",
+      "path": "src/search/orchestrator.ts",
+      "anchor": "throw new Error('Both semantic and grep searches failed');",
+      "line": 68
+    },
+    {
+      "id": "Q03",
+      "query": "検索結果を順位の逆数で重み付けして統合している箇所",
+      "path": "src/search/rrf.ts",
+      "anchor": "const contribution = 1 / (k + index + 1);",
+      "line": 27
+    },
+    {
+      "id": "Q04",
+      "query": "統合した検索候補の件数を上限まで切り詰める処理",
+      "path": "src/search/rrf.ts",
+      "anchor": ".slice(0, topK)",
+      "line": 50
+    },
+    {
+      "id": "Q05",
+      "query": "ベクトル検索で検索語を数値表現へ変換するところ",
+      "path": "src/search/semantic.ts",
+      "anchor": "const [queryVector] = await this.options.embeddingProvider.embed([params.query]);",
+      "line": 49
+    },
+    {
+      "id": "Q06",
+      "query": "ファイル絞り込みがある場合に多めの候補を先に取得する理由を調べたい",
+      "path": "src/search/semantic.ts",
+      "anchor": "const candidateLimit = hasFilePatterns ? topK * 5 : topK;",
+      "line": 65
+    },
+    {
+      "id": "Q07",
+      "query": "古い世代の構造化インデックスが検索結果に混入しない条件",
+      "path": "src/search/semantic.ts",
+      "anchor": "return activeGeneration !== undefined && activeGeneration === result.generationId;",
+      "line": 106
+    },
+    {
+      "id": "Q08",
+      "query": "同じファイルに属する近接した検索スニペットの行数を重複計上しない処理",
+      "path": "src/server/tools/hybrid-search.ts",
+      "anchor": "currentRange.endLine = Math.max(currentRange.endLine, range.endLine);",
+      "line": 29
+    },
+    {
+      "id": "Q09",
+      "query": "検索スニペットの読み込みでファイルが消えていたときに残りの検索を継続する場所",
+      "path": "src/server/tools/hybrid-search.ts",
+      "anchor": "// Cannot resolve this chunk's file path; skip its snippet without",
+      "line": 84
+    },
+    {
+      "id": "Q10",
+      "query": "複数のインデックス更新が同時に走らないよう直列化する処理",
+      "path": "src/indexer/project-write-coordinator.ts",
+      "anchor": "const release = await this.mutex.acquire();",
+      "line": 18
+    },
+    {
+      "id": "Q11",
+      "query": "インデックスの更新処理が例外を起こしても排他制御を解除する仕組み",
+      "path": "src/indexer/project-write-coordinator.ts",
+      "anchor": "release();",
+      "line": 22
+    },
+    {
+      "id": "Q12",
+      "query": "削除されたファイルのベクトルをメタデータより先に消す処理",
+      "path": "src/indexer/gc.ts",
+      "anchor": "limit(() => vectorStore.deleteByFilePath(path))",
+      "line": 30
+    },
+    {
+      "id": "Q13",
+      "query": "削除済みファイルの親ディレクトリが空になったら整理する処理",
+      "path": "src/indexer/gc.ts",
+      "anchor": "await metadataStore.pruneEmptyParents(orphanPath, pathExists);",
+      "line": 39
+    },
+    {
+      "id": "Q14",
+      "query": "ファイルパスを受け取った際にプロジェクト外への参照を防ぐ処理",
+      "path": "src/server/path-sanitizer.ts",
+      "anchor": "relativePath.startsWith('..' + path.sep)",
+      "line": 33
+    },
+    {
+      "id": "Q15",
+      "query": "シンボリックリンクをたどった結果がプロジェクト外に出ないよう検査する場所",
+      "path": "src/server/path-sanitizer.ts",
+      "anchor": "relativeRealPath.startsWith('..' + path.sep)",
+      "line": 57
+    },
+    {
+      "id": "Q16",
+      "query": "検索対象のパターンで括弧展開を使った親ディレクトリ参照を拒否する処理",
+      "path": "src/server/path-sanitizer.ts",
+      "anchor": "const tokens = normalized.split(/[/{},]+/);",
+      "line": 88
+    },
+    {
+      "id": "Q17",
+      "query": "埋め込み計算のサービスをローカルホストに制限している処理",
+      "path": "src/plugins/embeddings/ollama.ts",
+      "anchor": "parsedBaseUrl.hostname = await resolveLoopbackHost(parsedBaseUrl.hostname, 'Ollama embedding host');",
+      "line": 35
+    },
+    {
+      "id": "Q18",
+      "query": "複数の埋め込み要求が同じローカルモデルを取り合うのを防ぐ処理",
+      "path": "src/plugins/embeddings/ollama.ts",
+      "anchor": "const lock = await acquireGlobalLock('ollama', {",
+      "line": 58
+    },
+    {
+      "id": "Q19",
+      "query": "埋め込みモデルが想定と異なる次元のベクトルを返したときの検査",
+      "path": "src/plugins/embeddings/ollama.ts",
+      "anchor": "if (vector.length !== this.dimensions) {",
+      "line": 186
+    },
+    {
+      "id": "Q20",
+      "query": "埋め込みHTTP要求の時間制限を実装している箇所",
+      "path": "src/plugins/embeddings/ollama.ts",
+      "anchor": "controller.abort();",
+      "line": 145
+    },
+    {
+      "id": "Q21",
+      "query": "HTTP検索のリクエスト本文が大きすぎる場合に拒否する処理",
+      "path": "src/server/rest-api.ts",
+      "anchor": "if (totalSize > MAX_BODY_SIZE) {",
+      "line": 36
+    },
+    {
+      "id": "Q22",
+      "query": "外部から与えられた検索対象ファイルをプロジェクト相対パスへ変換する処理",
+      "path": "src/server/rest-api.ts",
+      "anchor": "return path.relative(options.projectRoot, absolutePath);",
+      "line": 105
+    },
+    {
+      "id": "Q23",
+      "query": "HTTP検索結果からファイル名とコード本文だけを取り出して返す処理",
+      "path": "src/server/rest-api.ts",
+      "anchor": "content: result.chunk.content,",
+      "line": 138
+    },
+    {
+      "id": "Q24",
+      "query": "LSPに指定する位置がサロゲートペアを分割しないか検査する処理",
+      "path": "src/lsp/target-resolver.ts",
+      "anchor": "export const checkLspPosition = (",
+      "line": 169
+    },
+    {
+      "id": "Q25",
+      "query": "シンボルIDやファイル位置を使うナビゲーション要求の引数検査",
+      "path": "src/lsp/target-resolver.ts",
+      "anchor": "export const validateNavigationTargetArgs = (",
+      "line": 83
+    },
+    {
+      "id": "Q26",
+      "query": "言語サーバーから返されたナビゲーション先の実ソースを検証する入口",
+      "path": "src/lsp/result-validator.ts",
+      "anchor": "export async function validateNavigationResults(input: {",
+      "line": 132
+    },
+    {
+      "id": "Q27",
+      "query": "言語サーバー起動前に実行許可や信頼条件を確認する処理",
+      "path": "src/lsp/trust-policy.ts",
+      "anchor": "export async function resolveApprovedLspLaunch(input: {",
+      "line": 47
+    },
+    {
+      "id": "Q28",
+      "query": "自分のプロセスが所有しているロックだけを解放する非同期処理",
+      "path": "src/server/process-lock.ts",
+      "anchor": "export async function releaseOwnedProcessLock(storageDir: string): Promise<void> {",
+      "line": 110
+    },
+    {
+      "id": "Q29",
+      "query": "言語サーバーの終了を一定時間だけ待つ処理",
+      "path": "src/lsp/process-manager.ts",
+      "anchor": "const waitForExit = (child: LspChildProcess, ms: number, exited: () => boolean): Promise<boolean> => {",
+      "line": 563
+    },
+    {
+      "id": "Q30",
+      "query": "検索用HTTPサーバーが外部ネットワークではなくループバックで待ち受ける設定",
+      "path": "src/bin/nexus.ts",
+      "anchor": "server.listen(port, \"127.0.0.1\", () => {",
+      "line": 516
+    }
+  ]
+}
