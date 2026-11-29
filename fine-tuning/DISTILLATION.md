@@ -11,7 +11,7 @@ P1は実験完了・採用なし。BGE FP32の既知30問 MRR .254786、nDCG@5 .
 - 学習はgroup内の教師softmax分布に対するKL（温度2、T²補正）90% + 弱正例へのlistwise CE 10%。Studentの2-logit差を順位スコアとし既存2ラベル契約を維持。2 epochs、seed42、AdamW 2e-5、1 group/step、勾配clip1。固定最終epoch、devで教師一致と弱ラベル指標を記録、未採用。
 - 同じ30問は学習除外済みの既知pilotに限る。P5の独立holdout、未知リポジトリ、並列負荷、製品採用は別判断。
 
-## 1. ローカル教師データ作成（次のOwner実行）
+## 1. ローカル教師データ作成（実行済み・再現用）
 
 既存venvと既存モデルのみを用いる。旧v1 test原本を指定（記録済みSHA必須）。Nexus専用worktreeは固定HEAD/clean。ホスト負荷を考慮し、期限内に終了しなければ停止。最低グループ数未達なら除外条件を緩めず停止。
 
@@ -35,6 +35,14 @@ jq '{status,counts,eligible_symbols,excluded_paths_count,sha256}' data/nexus-dis
 成功時のみ新規出力に3ファイルを作成。データ本文や秘密情報をGit/チャットに貼らない。まずmanifestの上記抜粋をOwner checkpointにする。以降のColab転送・GPU割当・学習は別の明示承認が必要。
 
 ## 2. Colab（承認後のみ、手動実行）
+
+P2-Bは完了済み（[実績](results/nexus-distill-dataset-20261129.md)）。再生成不要。既存の3ファイルを固定hash検証して梱包:
+
+```bash
+python -m distill_bundle --data data/nexus-distill-v2 --output data/nexus-distill-v2.zip
+```
+
+表示されたZIP SHA-256を [蒸留専用Notebook](colab/nexus-distillation-training.ipynb) の設定セルへ入力。L4選択前に利用権・転送許可・CU予算確認。各セルの承認フラグを明示変更して順に実行。コードはP2-A a85aaa2cdbbafbf88e8cdb2ffb41766949ed3e0f に固定。モデル回収ZIPは `model/` と `receipt.json` のみ。自宅で取得SHAを確認し、ランタイムを削除。下記CLIはNotebookを使わない場合の代替手順。
 
 固定したbenchmark commitのコードをColabへ取得し、requirements-ml.txtを利用。既存 google-colab-cli または notebook を使う。転送対象は **train.jsonl, dev.jsonl, distillation-manifest.json のみ**。旧test、capture、Teacher weights、元リポジトリ、認証情報を送らない。利用権・秘密情報をOwnerが確認。GPU/CU予算と60分の実行上限を決め、失敗時も停止・割当解除する。固定ベースのライセンスとrevisionを確認し、未学習snapshotを明示取得。
 
