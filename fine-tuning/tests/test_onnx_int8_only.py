@@ -60,6 +60,21 @@ class Int8OnlyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_lineage(self.history,bad,self.quantized,self.source)
 
+    def test_exact_integer_coverage(self):
+        for key, value in (("matched_nodes",145),("matched_nodes",146.0),
+                           ("target_nodes",146.0),("target_nodes",0),
+                           ("complete",False),("dynamic_preserved",False),
+                           ("missing_outputs",["missing"])):
+            bad=copy.deepcopy(self.quantized)
+            # Even a reported ratio of 1.0 cannot bypass exact counts.
+            bad["settings"]["coverage"][key]=value
+            with self.subTest(key=key,value=value), self.assertRaises(ValueError):
+                verify_lineage(self.history,self.folded,bad,self.source)
+        bad=copy.deepcopy(self.folded)
+        bad["settings"]["constant_matrix_targets"]=146.0
+        with self.assertRaises(ValueError):
+            verify_lineage(self.history,bad,self.quantized,self.source)
+
     def test_outcome_separates_latency_quality_and_unknown(self):
         refs=self.refs(copy.deepcopy(self.history))
         from real_search.cpu_tune import summarize
@@ -88,11 +103,18 @@ class Int8OnlyTests(unittest.TestCase):
                  patch("real_search.onnx_int8_only.prior_baseline",return_value=self.base), \
                  patch("real_search.onnx_int8_only.read_conversion",side_effect=lambda p,s,b: self.folded if b=="ort_fp32" else self.quantized), \
                  patch("real_search.onnx_int8_only.validate_graph"), \
-                 patch("real_search.onnx_int8_only.coverage",return_value=self.coverage), \
+                 patch("real_search.onnx_int8_only.coverage",return_value=self.coverage) as graph_coverage, \
                  patch("real_search.onnx_int8_only.verify_repo"), \
                  patch("real_search.onnx_int8_only.versions",return_value={}), \
                  patch("real_search.onnx_int8_only.os.sched_getaffinity",return_value=set(range(24))), \
                  patch("real_search.onnx_int8_only.execute_arm",side_effect=subprocess.TimeoutExpired("worker",600)) as execute:
+                # Receipt's derived ratio must also match the real graph.
+                graph_coverage.return_value=dict(self.coverage,coverage=0.999)
+                with self.assertRaisesRegex(ValueError,"coverage differs"):
+                    measure(args)
+                execute.assert_not_called()
+                self.assertFalse((root/"output").exists())
+                graph_coverage.return_value=self.coverage
                 self.assertEqual(measure(args),2)
                 execute.assert_called_once_with("ort_int8",root/"int8",root/"model",self.work,16,1,600)
             report=json.loads((root/"output").read_text())

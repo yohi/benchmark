@@ -53,12 +53,20 @@ def verify_lineage(historical, folded, quantized, source_id):
             or qs.get("synthetic_finite_shape_check") is not True):
         raise ValueError("historical/folded/INT8 conversion lineage mismatch")
     report = qs.get("coverage")
-    if (not isinstance(report, dict) or report.get("complete") is not True
-            or report.get("coverage") != 1.0 or report.get("dynamic_preserved") is not True
-            or report.get("missing_outputs") != []
-            or report.get("matched_nodes") != fs.get("constant_matrix_targets")
-            or report.get("target_nodes") != fs.get("constant_matrix_targets")
-            or type(report.get("target_nodes")) is not int or report["target_nodes"] < 1):
+    # Full coverage is an exact integer count contract, not a rounded ratio.
+    # The entire receipt (including its derived ratio) is checked against the
+    # independently recomputed graph coverage before starting the worker.
+    if not isinstance(report, dict):
+        raise ValueError("complete constant matrix coverage required")
+    targets = report.get("target_nodes")
+    matched = report.get("matched_nodes")
+    folded_targets = fs.get("constant_matrix_targets")
+    if (type(targets) is not int or targets < 1
+            or type(matched) is not int or matched != targets
+            or type(folded_targets) is not int or folded_targets != targets
+            or report.get("complete") is not True
+            or report.get("dynamic_preserved") is not True
+            or report.get("missing_outputs") != []):
         raise ValueError("complete constant matrix coverage required")
     return report
 
