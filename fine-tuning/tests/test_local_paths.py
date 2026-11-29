@@ -64,6 +64,26 @@ class LocalPathTests(unittest.TestCase):
 
 
 class GitInputTests(unittest.TestCase):
+    def test_revision_is_resolved_via_stdin_with_fixed_git_argv(self):
+        revision = "feature+urgent"
+        object_id = b"0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with patch("dataset_generator.extractor.subprocess.run") as run:
+                run.return_value.stdout = object_id + b" commit\n"
+                result = extractor_git(root, "resolve", revision)
+
+            self.assertEqual(result, object_id + b"\n")
+            run.assert_called_once_with(
+                ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input=b"feature+urgent^{commit}\n",
+                cwd=root,
+                check=True,
+                capture_output=True,
+                timeout=60,
+                shell=False,
+            )
+
     def test_control_char_revision_is_rejected_before_git(self):
         with tempfile.TemporaryDirectory() as d:
             with patch("dataset_generator.extractor.subprocess.run") as run:

@@ -141,19 +141,54 @@ def worker_command(model, dataset, task, max_length, iterations, warmup, threads
            for value in (max_length, iterations, warmup, threads, batch)):
         raise ValueError("positive integer worker parameters required")
     model_path, dataset_path = paths
+    payload = json.dumps({
+        "model": model_path,
+        "dataset": dataset_path,
+        "task": task,
+        "max_length": max_length,
+        "iterations": iterations,
+        "warmup": warmup,
+        "worker_threads": threads,
+        "worker_batch": batch,
+    })
     return [
-        sys.executable, str(Path(__file__).resolve()),
-        "--model", model_path, "--dataset", dataset_path, "--task", task,
-        "--max-length", str(max_length), "--iterations", str(iterations),
-        "--warmup", str(warmup), "--worker-threads", str(threads),
-        "--worker-batch", str(batch),
-    ]
+        sys.executable, str(Path(__file__).resolve()), "--internal-worker",
+    ], payload
+
+
+def parse_worker_payload(payload):
+    try:
+        config = json.loads(payload)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid worker configuration") from exc
+    expected = {
+        "model", "dataset", "task", "max_length", "iterations", "warmup",
+        "worker_threads", "worker_batch",
+    }
+    if not isinstance(config, dict) or set(config) != expected:
+        raise ValueError("invalid worker configuration fields")
+    for key in ("model", "dataset"):
+        value = config[key]
+        if not isinstance(value, str) or not Path(value).is_absolute() or any(
+            ord(char) < 32 or ord(char) == 127 for char in value
+        ):
+            raise ValueError(f"invalid worker {key} path")
+    if not isinstance(config["task"], str) or config["task"] not in {
+        "ranking", "classification"
+    }:
+        raise ValueError("invalid task")
+    if any(type(config[key]) is not int or config[key] < 1 for key in (
+        "max_length", "iterations", "warmup", "worker_threads", "worker_batch"
+    )):
+        raise ValueError("positive integer worker parameters required")
+    return argparse.Namespace(**config)
 
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--model", required=True)
-    p.add_argument("--dataset", required=True)
+    p.add_argument("--internal-worker", action="store_true")
+    p.add_argument("--model")
+    p.add_argument("--dataset")
     p.add_argument("--threads", default="1,2,4,6,8,12,16,24")
     p.add_argument("--batch-sizes", default="1,4,8,16")
     p.add_argument("--warmup", type=int, default=5)
@@ -170,6 +205,17 @@ def main():
     a=p.parse_args()
     if sys.platform != "linux":
         p.error("Linux only (RSS units)")
+    if a.internal_worker:
+        try:
+            config = parse_worker_payload(sys.stdin.read())
+            config.model = str(model_directory(config.model))
+            config.dataset = str(existing_file(config.dataset))
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
+        print(json.dumps(worker(config), allow_nan=False))
+        return
+    if not a.model or not a.dataset:
+        p.error("--model and --dataset are required")
     if min(a.iterations,a.max_length,a.timeout)<1 or a.warmup<1 or not 0<=a.max_quality_loss<=1:
         p.error("invalid limits")
     try:
@@ -199,10 +245,10 @@ def main():
     for t,b in configs:
         print(f"[START] threads={t} batch={b}", file=sys.stderr, flush=True)
         env=dict(os.environ, OMP_NUM_THREADS=str(t), MKL_NUM_THREADS=str(t), TOKENIZERS_PARALLELISM="false")
-        cmd=worker_command(a.model,a.dataset,a.task,a.max_length,a.iterations,a.warmup,t,b)
+        cmd, worker_input=worker_command(a.model,a.dataset,a.task,a.max_length,a.iterations,a.warmup,t,b)
         try:
-            proc=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=a.timeout,check=True,
-                                shell=False)
+            proc=subprocess.run(cmd,input=worker_input,env=env,capture_output=True,text=True,
+                                timeout=a.timeout,check=True,shell=False)
             result=json.loads(proc.stdout)
             results.append(result)
             print(f"threads={t} batch={b}: p95 workload={result['p95_workload_ms']:.2f}ms",file=sys.stderr)

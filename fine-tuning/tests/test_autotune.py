@@ -1,5 +1,6 @@
 import unittest
 import tempfile
+import json
 from pathlib import Path
 import sys
 import autotune
@@ -16,25 +17,24 @@ class TuneTests(unittest.TestCase):
             dataset = root / "data set.jsonl"
             dataset.write_text("{}", encoding="utf-8")
 
-            command = command_builder(
+            command, payload = command_builder(
                 model, dataset, "ranking", 256, 10, 5, 4, 8
             )
 
-            self.assertEqual(command[0], sys.executable)
-            self.assertEqual(command[1], str(Path(autotune.__file__).resolve()))
             self.assertEqual(
-                command[2:],
-                [
-                    "--model", str(model.resolve()),
-                    "--dataset", str(dataset.resolve()),
-                    "--task", "ranking",
-                    "--max-length", "256",
-                    "--iterations", "10",
-                    "--warmup", "5",
-                    "--worker-threads", "4",
-                    "--worker-batch", "8",
-                ],
+                command,
+                [sys.executable, str(Path(autotune.__file__).resolve()), "--internal-worker"],
             )
+            self.assertEqual(json.loads(payload), {
+                "model": str(model.resolve()),
+                "dataset": str(dataset.resolve()),
+                "task": "ranking",
+                "max_length": 256,
+                "iterations": 10,
+                "warmup": 5,
+                "worker_threads": 4,
+                "worker_batch": 8,
+            })
 
     def test_worker_command_rejects_untrusted_paths_and_parameters(self):
         command_builder = getattr(autotune, "worker_command", None)
@@ -61,6 +61,34 @@ class TuneTests(unittest.TestCase):
             for args in invalid_cases:
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     command_builder(*args)
+
+    def test_parse_worker_payload_rejects_malformed_values(self):
+        parse_payload = getattr(autotune, "parse_worker_payload", None)
+        self.assertTrue(callable(parse_payload), "parse_worker_payload must be available")
+        valid = {
+            "model": "/models/model",
+            "dataset": "/data/train.jsonl",
+            "task": "ranking",
+            "max_length": 256,
+            "iterations": 10,
+            "warmup": 5,
+            "worker_threads": 4,
+            "worker_batch": 8,
+        }
+        invalid_payloads = [
+            {key: value for key, value in valid.items() if key != "task"},
+            dict(valid, unexpected=True),
+            dict(valid, task="--help"),
+            dict(valid, task=[]),
+            dict(valid, max_length=0),
+            dict(valid, iterations=True),
+            dict(valid, warmup="5"),
+            dict(valid, worker_threads=-1),
+            dict(valid, worker_batch=0),
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                parse_payload(json.dumps(payload))
 
     def test_percentile(self):
         self.assertEqual(percentile([5,1,2],.95),5)

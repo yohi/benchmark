@@ -33,24 +33,35 @@ def git(repo, operation, value):
     if operation == "resolve":
         if not valid_revision(value):
             raise ValueError("invalid Git revision")
-        args = ["rev-parse", "--verify", "--end-of-options", value + "^{commit}"]
+        args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"]
+        git_input = (value + "^{commit}\n").encode("utf-8")
     elif operation == "tree":
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
             raise ValueError("invalid Git commit ID")
         args = ["ls-tree", "-r", "-z", "-l", value]
+        git_input = None
     elif operation == "blob":
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
             raise ValueError("invalid Git blob ID")
         args = ["cat-file", "blob", value]
+        git_input = None
     else:
         raise ValueError("unsupported Git operation")
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
+    result = subprocess.run(
+        ["git", *args],
+        input=git_input,
+        cwd=repo,
         check=True,
         capture_output=True,
         timeout=60,
         shell=False,
     ).stdout
+    if operation == "resolve":
+        match = re.fullmatch(rb"([0-9a-f]{40}) commit\n", result)
+        if not match:
+            raise ValueError("revision did not resolve to a commit")
+        return match.group(1) + b"\n"
+    return result
 
 
 def extract(path, text):
