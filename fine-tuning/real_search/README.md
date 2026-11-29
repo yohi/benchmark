@@ -20,7 +20,7 @@ python -m real_search.benchmark capture \
   --output runs/nexus-real-capture.json
 ```
 
-NEXUS_PORTは実際のHTTP v1ポートを事前設定。各問最大20候補。空結果を失敗と数える。取得候補は固定Git blob中に同じ本文があるか照合。整形・合成チャンクや古い本文等で不一致なら停止し、誤ったソースを採点しない。
+NEXUS_PORTは実際のHTTP v1ポートを事前設定。各問最大20候補。空結果を失敗と数える。取得候補は固定Git blob中に同じ本文があるか照合。連続一致しないTypeScript/JavaScriptのimport集約チャンクだけは、固定Git blobを入力に、既存の信頼済みNexusビルドの純正Chunkerで再生成し完全一致を検証する（maxChunkChars=1000固定、ファイル単位キャッシュ、capture/compare共通）。ビルドは固定commitから作成済みであることをOwnerが確認する。Nodeまたはビルドが利用できない、再生成に失敗する、あるいは一致しない場合は停止する。古い本文や任意の加工チャンクを許容するものではない。
 
 ## 2. 自前モデルの比較（追加ダウンロードなし）
 

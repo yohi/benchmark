@@ -21,6 +21,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -v
           python3 -m compileall -q .
+          node --check real_search/regenerate_imports.mjs
           python3 - <<'PY'
           import ast, json
           from pathlib import Path

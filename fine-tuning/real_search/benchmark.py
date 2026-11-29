@@ -59,7 +59,38 @@ def load_cases():
     return data
 
 
-def normalize_candidates(results, root, read):
+# Fixed Nexus .nexus.json setting used by the isolated benchmark runtime.
+CHUNK_MAX_CHARS = 1000
+TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
+CHUNK_HELPER = Path(__file__).with_name("regenerate_imports.mjs")
+
+
+def regenerated_import_reader(root):
+    """Cache exact native legacy import chunks per file for this capture/compare."""
+    cache = {}
+
+    def read(path, source):
+        if Path(path).suffix not in TS_EXTENSIONS:
+            return frozenset()
+        if path not in cache:
+            # Source is the already validated pinned Git blob, never live file text.
+            payload = json.dumps({"filePath": path, "source": source,
+                                  "maxChunkChars": CHUNK_MAX_CHARS}, ensure_ascii=False)
+            result = subprocess.run(
+                ["node", str(CHUNK_HELPER.resolve()), str(root)],
+                input=payload, encoding="utf-8", capture_output=True,
+                check=True, timeout=30, cwd=root,
+            )
+            chunks = json.loads(result.stdout)
+            if not isinstance(chunks, list) or not all(isinstance(c, str) and c.strip() for c in chunks):
+                raise ValueError("invalid regenerated import chunks")
+            cache[path] = frozenset(chunks)
+        return cache[path]
+
+    return read
+
+
+def normalize_candidates(results, root, read, regenerate_imports=None):
     if not isinstance(results, list) or len(results) > LIMIT:
         raise ValueError("unexpected result count")
     items = []
@@ -71,9 +102,14 @@ def normalize_candidates(results, root, read):
             p = p.relative_to(root)
         path = p.as_posix()
         content = r["content"]
-        # Exact contiguous source evidence; do not score stale or rewritten chunks.
-        if not content.strip() or content.strip() not in read(path):
-            raise ValueError(f"candidate not found verbatim in pinned source: {path}")
+        source = read(path)
+        if not content.strip():
+            raise ValueError(f"empty candidate: {path}")
+        if content.strip() not in source:
+            # Only exact output from the native import aggregation is accepted.
+            # No whitespace normalization, arbitrary subsequence, or live file fallback.
+            if regenerate_imports is None or content not in regenerate_imports(path, source):
+                raise ValueError(f"candidate not verified against pinned source: {path}")
         items.append({"file": path, "content": content})
     return items
 
@@ -116,13 +152,14 @@ def capture(a, data):
     root = Path(a.repo).resolve()
     verify_repo(root, data["source_commit"])
     read = source_reader(root, data["source_commit"])
+    regenerate_imports = regenerated_import_reader(root)
     queries = []
     for c in data["cases"]:
         lines = read(c["path"]).splitlines()
         if not 1 <= c["line"] <= len(lines) or c["anchor"] not in lines[c["line"]-1]:
             raise ValueError(f"anchor mismatch: {c['id']}")
         results, ms = search(a.port, c["query"], a.timeout)
-        items = normalize_candidates(results, root, read)
+        items = normalize_candidates(results, root, read, regenerate_imports)
         queries.append({"id": c["id"], "retrieval_ms": ms, "candidates": items})
         print(f"[capture] {c['id']} {len(items)} candidates {ms:.1f}ms", file=sys.stderr, flush=True)
     verify_repo(root, data["source_commit"])
@@ -196,6 +233,7 @@ def compare(a, data):
     root=Path(a.repo).resolve()
     verify_repo(root,data["source_commit"])
     read=source_reader(root,data["source_commit"])
+    regenerate_imports=regenerated_import_reader(root)
     capture_data=json.loads(Path(a.capture).read_text(encoding="utf-8"))
     cases=data["cases"]
     queries=capture_data["queries"]
@@ -205,7 +243,7 @@ def compare(a, data):
         [x["id"] for x in queries] != [c["id"] for c in cases]):
         raise ValueError("capture identity mismatch")
     for q in queries:
-        q["candidates"]=normalize_candidates(q["candidates"],root,read)
+        q["candidates"]=normalize_candidates(q["candidates"],root,read,regenerate_imports)
     custom=model_identity(a.custom_model)
     if custom.get("model.safetensors") != MODEL_SHA or custom.get("tokenizer.json") != TOKENIZER_SHA:
         raise ValueError("custom model/tokenizer differs from fixed v1")
