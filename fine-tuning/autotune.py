@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 from lab import load, validate
 from mvp import metrics, pair
@@ -84,6 +85,29 @@ def recommend(results, baseline, max_loss, max_p95, max_rss):
     return min(eligible, key=lambda r:(r["p95_workload_ms"], r["threads"], r["batch_size"])) if eligible else None
 
 
+def failure_record(t, b, exc):
+    stderr = getattr(exc, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    return dict(threads=t, batch_size=b, error=type(exc).__name__,
+                stderr=(stderr or "")[-1000:])
+
+
+def publish_record(path, record):
+    # Serialize first, then publish a complete file without overwriting another run.
+    payload = json.dumps(record, indent=2, allow_nan=False) + "\n"
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix=".autotune-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(name, path)
+    finally:
+        os.unlink(name)
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--model", required=True)
@@ -124,6 +148,7 @@ def main():
     configs=list(dict.fromkeys([(1,1)]+list(itertools.product(threads,batches))))
     results, failures=[],[]
     for t,b in configs:
+        print(f"[START] threads={t} batch={b}", file=sys.stderr, flush=True)
         env=dict(os.environ, OMP_NUM_THREADS=str(t), MKL_NUM_THREADS=str(t), TOKENIZERS_PARALLELISM="false")
         cmd=[sys.executable,str(Path(__file__).resolve()),"--model",a.model,"--dataset",a.dataset,
              "--task",a.task,"--max-length",str(a.max_length),"--iterations",str(a.iterations),
@@ -134,8 +159,8 @@ def main():
             results.append(result)
             print(f"threads={t} batch={b}: p95 workload={result['p95_workload_ms']:.2f}ms",file=sys.stderr)
         except (subprocess.SubprocessError, ValueError, KeyError) as exc:
-            failures.append(dict(threads=t,batch_size=b,error=type(exc).__name__,
-                                 stderr=(getattr(exc,"stderr","") or "")[-1000:]))
+            failures.append(failure_record(t,b,exc))
+            print(f"[FAILED] threads={t} batch={b}: {type(exc).__name__}", file=sys.stderr, flush=True)
             if (t,b)==(1,1):
                 break
     baseline=next((r for r in results if (r["threads"],r["batch_size"])==(1,1)),None)
@@ -151,8 +176,7 @@ def main():
                 dataset_sha256=hashlib.sha256(Path(a.dataset).read_bytes()).hexdigest(),
                 model_sha256=model_files,parameters=vars(a),selection_metric="p95 complete dataset pass",
                 caveat="Use dev only; single process; workload latency is not per-query latency.")
-    with Path(a.output).open("x",encoding="utf-8") as f:
-        json.dump(record,f,indent=2,allow_nan=False)
+    publish_record(a.output, record)
     print(json.dumps(dict(status=record["status"],recommended=selected),indent=2))
     if not selected:
         sys.exit(2)
