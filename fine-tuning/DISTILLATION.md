@@ -34,7 +34,7 @@ jq '{status,counts,eligible_symbols,excluded_paths_count,sha256}' data/nexus-dis
 
 成功時のみ新規出力に3ファイルを作成。データ本文や秘密情報をGit/チャットに貼らない。まずmanifestの上記抜粋をOwner checkpointにする。以降のColab転送・GPU割当・学習は別の明示承認が必要。
 
-## 2. Colab（承認後のみ、手動実行）
+## 2. Colab（実行済み・再現用）
 
 P2-Bは完了済み（[実績](results/nexus-distill-dataset-20261129.md)）。再生成不要。既存の3ファイルを固定hash検証して梱包:
 
@@ -66,7 +66,7 @@ timeout 1800s python -u -m distill_train \
 
 モデルディレクトリのみ回収（manifestとモデル・Tokenizer、SHA256照合）。元データは返却ZIPへ入れない。学習失敗・OOM時に設定を自動調整しない。ランタイム削除を確認。
 
-## 3. 固定モデルのCPU pilot（別承認後）
+## 3. 固定モデルのCPU pilot（実行済み・再現用）
 
 ```bash
 timeout 600s python -m distill_pilot \
@@ -79,3 +79,7 @@ timeout 600s python -m distill_pilot \
 ```
 
 16:1 / 256 / 30問600候補、追加p95 500ms以下、MRR/nDCG/RecallがBGE FP32基準以上を暫定目標にする。既知pilotは採用条件ではない。追加最適化・再学習・Nexus統合を自動開始しない。P2実装後の次の判断はデータ生成結果、実GPU学習、独立評価の順に限定する。
+
+## 4. P2最終結果（2026-11-30 JST）
+
+[P2最終実験記録](results/nexus-distill-v2-20261130.md)。固定教師データ生成・Colab L4学習・ローカル回収・CPU既知pilot完了。Dev Teacher Top1一致率81.67%、CPU p95 426.538ms（目標500ms以下達成）、MRR 0.082867、nDCG@5 0.085980、Recall@5 5/30（品質目標未達）。採用なし。既存成果物の再生成・再学習・再測定は不要。P3 Retrieval改善は別のOwner判断。独立評価とTokenizer警告の影響は未検証。
