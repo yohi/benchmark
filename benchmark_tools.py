@@ -103,8 +103,8 @@ def _same_json_value(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
-def load_manifest(path: Path = MANIFEST) -> dict[str, Any]:
-    manifest = parse_strict_json(path.read_text(encoding="utf-8"))
+def load_manifest() -> dict[str, Any]:
+    manifest = parse_strict_json(MANIFEST.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.keys() != MANIFEST_KEYS:
         raise ValueError("manifest has missing or unknown top-level fields")
     if manifest["schema_version"] != 1 or manifest["suite_id"] != "lfm3-structured-tools-v1":
@@ -874,7 +874,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("benchmark", "benchmark-tools", "report", "compare", "test"))
     parser.add_argument("--results", type=Path, default=Path("results"))
     parser.add_argument("--baseline", help="baseline run ID for offline compare")
-    parser.add_argument("--manifest", type=Path, default=MANIFEST)
     args = parser.parse_args(argv)
     if args.command == "test":
         import unittest
@@ -882,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
     if args.command in {"benchmark", "benchmark-tools"}:
         try:
-            manifest = load_manifest(args.manifest)
+            manifest = load_manifest()
             runtime = manifest["runtime"]
             client = OllamaClient(runtime["endpoint"], runtime["api_timeout_seconds"])
         except Exception as exc:

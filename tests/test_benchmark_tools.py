@@ -13,6 +13,7 @@ from benchmark_tools import (
     evaluate_json_case,
     evaluate_tool_case,
     load_manifest,
+    main,
     parse_strict_json,
     record_blocked_run,
     render_report,
@@ -86,6 +87,11 @@ class ToolEvaluationTests(unittest.TestCase):
 
 
 class RunAndCompareTests(unittest.TestCase):
+    def test_cli_rejects_arbitrary_manifest_path(self):
+        with self.assertRaises(SystemExit) as raised:
+            main(["benchmark-tools", "--manifest", "/etc/passwd"])
+        self.assertEqual(raised.exception.code, 2)
+
     def test_summary_does_not_turn_unmeasured_cases_into_passes(self):
         summary = summarize(
             [
@@ -105,8 +111,8 @@ class RunAndCompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
             manifest = Path(directory) / "manifest.json"
             manifest.write_text('{"suite_id":"tools","unexpected":true}', encoding="utf-8")
-            with self.assertRaises(ValueError):
-                load_manifest(manifest)
+            with patch("benchmark_tools.MANIFEST", manifest), self.assertRaises(ValueError):
+                load_manifest()
 
     def test_loopback_client_rejects_external_endpoint(self):
         for endpoint in (
@@ -142,8 +148,8 @@ class RunAndCompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
             path = Path(directory) / "manifest.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                load_manifest(path)
+            with patch("benchmark_tools.MANIFEST", path), self.assertRaises(ValueError):
+                load_manifest()
 
     def test_manifest_rejects_changed_fixed_expected_value(self):
         manifest = json.loads(Path("benchmark-tools.json").read_text(encoding="utf-8"))
@@ -151,8 +157,8 @@ class RunAndCompareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
             path = Path(directory) / "manifest.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                load_manifest(path)
+            with patch("benchmark_tools.MANIFEST", path), self.assertRaises(ValueError):
+                load_manifest()
 
     def test_digest_mismatch_is_rejected_without_model_call(self):
         client = OllamaClient("http://127.0.0.1:11434", 1)
