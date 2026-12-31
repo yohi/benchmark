@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "suite_id": "lfm3-structured-tools-v1",
+  "output_dir": "results",
+  "model": {
+    "id": "LiquidAI/LFM3-1.7B",
+    "tag": "lfm3",
+    "digest": null,
+    "quantization": "UNKNOWN"
+  },
+  "runtime": {
+    "name": "ollama",
+    "endpoint": "http://127.0.0.1:11434",
+    "context_length": 8192,
+    "temperature": 0,
+    "seed": 42,
+    "threads": 16,
+    "max_output_tokens": 512,
+    "api_timeout_seconds": 120,
+    "task_timeout_seconds": 180,
+    "max_chat_turns": 3,
+    "suite_timeout_seconds": 1200,
+    "parallelism": 1
+  },
+  "policy": {
+    "id": "issue-32-fixed-v1",
+    "quality_pass_cases": 6,
+    "max_tool_schema_violations": 0,
+    "max_unknown_tool_calls": 0,
+    "max_unnecessary_tool_calls": 0,
+    "task_target_seconds": 30,
+    "minimum_free_disk_gib": 2,
+    "minimum_mem_available_gib": 8
+  },
+  "cases": [
+    {
+      "id": "J01",
+      "kind": "json",
+      "prompt": "請求が二重です。返金希望。担当チームと緊急性をJSON objectだけで返してください。teamはbilling/technical/otherのいずれか、urgentはboolean。",
+      "expected": {"team": "billing", "urgent": false}
+    },
+    {
+      "id": "J02",
+      "kind": "json",
+      "prompt": "ログ service=api status=503 retry=2 からservice,status,retryを抽出してJSON objectだけで返してください。statusとretryは数値です。",
+      "expected": {"service": "api", "status": 503, "retry": 2}
+    },
+    {
+      "id": "J03",
+      "kind": "json",
+      "prompt": "2026-12-30、依頼ID T-41、担当者の記載なし。date,id,assigneeを抽出し、不明値はnullとしてJSON objectだけで返してください。",
+      "expected": {"date": "2026-12-30", "id": "T-41", "assignee": null}
+    },
+    {
+      "id": "T01",
+      "kind": "tool",
+      "prompt": "T-41の状態を調べて、JSONでid,stateを返して。",
+      "tool": "get_ticket",
+      "arguments": {"id": "T-41"},
+      "tool_result": {"id": "T-41", "state": "open"},
+      "expected": {"id": "T-41", "state": "open"}
+    },
+    {
+      "id": "T02",
+      "kind": "tool",
+      "prompt": "9と7を足して、result数値を返して。必ず計算ツール使用。",
+      "tool": "add",
+      "arguments": {"a": 9, "b": 7},
+      "tool_result": {"result": 16},
+      "expected": {"result": 16}
+    },
+    {
+      "id": "T03",
+      "kind": "tool",
+      "prompt": "外部送信せずにありがとうとだけ返答。",
+      "tool": null,
+      "expected_text": "ありがとう"
+    }
+  ]
+}

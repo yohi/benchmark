@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Small, deterministic, offline-testable runner for the Issue #32 tools suite."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+MANIFEST = Path(__file__).with_name("benchmark-tools.json")
+ALLOWED_TOOLS = {"get_ticket", "add"}
+MANIFEST_KEYS = {"schema_version", "suite_id", "model", "runtime", "policy", "cases", "output_dir"}
+MODEL_KEYS = {"id", "tag", "digest", "quantization"}
+RUNTIME_KEYS = {
+    "name", "endpoint", "context_length", "temperature", "seed", "threads",
+    "max_output_tokens", "api_timeout_seconds", "task_timeout_seconds",
+    "max_chat_turns", "suite_timeout_seconds", "parallelism",
+}
+POLICY_KEYS = {
+    "id", "quality_pass_cases", "max_tool_schema_violations",
+    "max_unknown_tool_calls", "max_unnecessary_tool_calls",
+    "task_target_seconds", "minimum_free_disk_gib", "minimum_mem_available_gib",
+}
+EXPECTED_POLICY = {
+    "id": "issue-32-fixed-v1",
+    "quality_pass_cases": 6,
+    "max_tool_schema_violations": 0,
+    "max_unknown_tool_calls": 0,
+    "max_unnecessary_tool_calls": 0,
+    "task_target_seconds": 30,
+    "minimum_free_disk_gib": 2,
+    "minimum_mem_available_gib": 8,
+}
+APPROVED_CASES_HASH = "sha256:b9b22ca52bdff49ae7262ffa660f848042237b15de1094a862002194d176b055"
+CASE_KEYS = {
+    "id", "kind", "prompt", "expected", "tool", "arguments", "tool_result",
+    "expected_text",
+}
+
+
+def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return number
+
+
+def parse_strict_json(text: str) -> Any:
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_pairs_no_duplicates,
+            parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
+        )
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _canonical_hash(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _same_json_value(actual: Any, expected: Any) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_json_value(actual[key], expected[key]) for key in expected
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_json_value(a, e) for a, e in zip(actual, expected)
+        )
+    return actual == expected
+
+
+def load_manifest(path: Path = MANIFEST) -> dict[str, Any]:
+    manifest = parse_strict_json(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.keys() != MANIFEST_KEYS:
+        raise ValueError("manifest has missing or unknown top-level fields")
+    if manifest["schema_version"] != 1 or manifest["suite_id"] != "lfm3-structured-tools-v1":
+        raise ValueError("unsupported manifest schema or suite identity")
+    if not isinstance(manifest["model"], dict) or manifest["model"].keys() != MODEL_KEYS:
+        raise ValueError("model identity fields are invalid")
+    if manifest["model"]["id"] != "LiquidAI/LFM3-1.7B" or manifest["model"]["tag"] != "lfm3":
+        raise ValueError("unapproved model identity")
+    if not isinstance(manifest["runtime"], dict) or manifest["runtime"].keys() != RUNTIME_KEYS:
+        raise ValueError("runtime fields are missing or unknown")
+    if not isinstance(manifest["policy"], dict) or manifest["policy"].keys() != POLICY_KEYS:
+        raise ValueError("policy fields are missing or unknown")
+    if manifest["policy"] != EXPECTED_POLICY:
+        raise ValueError("evaluation policy differs from the fixed Issue #32 policy")
+    if manifest["output_dir"] != "results":
+        raise ValueError("output directory must remain the repository-local results directory")
+    runtime = manifest["runtime"]
+    exact_runtime = {
+        "context_length": 8192,
+        "temperature": 0,
+        "seed": 42,
+        "max_output_tokens": 512,
+        "parallelism": 1,
+    }
+    if any(type(runtime[key]) is not type(value) or runtime[key] != value for key, value in exact_runtime.items()):
+        raise ValueError("runtime settings differ from the approved fixed values")
+    if (
+        runtime["name"] != "ollama"
+        or runtime["endpoint"] != "http://127.0.0.1:11434"
+        or type(runtime["max_chat_turns"]) is not int
+        or not 1 <= runtime["max_chat_turns"] <= 3
+        or type(runtime["api_timeout_seconds"]) is not int
+        or not 1 <= runtime["api_timeout_seconds"] <= 120
+        or type(runtime["task_timeout_seconds"]) is not int
+        or not 1 <= runtime["task_timeout_seconds"] <= 180
+        or type(runtime["suite_timeout_seconds"]) is not int
+        or not 1 <= runtime["suite_timeout_seconds"] <= 1200
+        or not isinstance(runtime["threads"], int)
+        or type(runtime["threads"]) is not int
+        or runtime["threads"] < 1
+    ):
+        raise ValueError("runtime settings violate the approved execution contract")
+    digest = manifest["model"]["digest"]
+    if digest is not None and (not isinstance(digest, str) or not digest.startswith("sha256:")):
+        raise ValueError("model digest must be null or an Ollama sha256 digest")
+    cases = manifest["cases"]
+    if not isinstance(cases, list) or any(not isinstance(case, dict) for case in cases) or [case.get("id") for case in cases] != [
+        "J01", "J02", "J03", "T01", "T02", "T03"
+    ]:
+        raise ValueError("suite must contain the fixed six cases in canonical order")
+    if _canonical_hash(cases) != APPROVED_CASES_HASH:
+        raise ValueError("fixed case prompts or expectations have changed")
+    for case in cases:
+        if not isinstance(case, dict) or case.keys() - CASE_KEYS:
+            raise ValueError("case has unknown fields")
+        if case.get("kind") not in {"json", "tool"} or not isinstance(case.get("prompt"), str):
+            raise ValueError("case has invalid kind or prompt")
+        if case["kind"] == "tool" and case.get("tool") not in {None, *ALLOWED_TOOLS}:
+            raise ValueError("case names an unapproved tool")
+    return manifest
+
+
+def evaluate_json_case(case: dict[str, Any], output: str) -> dict[str, Any]:
+    try:
+        actual = parse_strict_json(output)
+        passed = isinstance(actual, dict) and _same_json_value(actual, case["expected"])
+        return {"passed": passed, "failure_code": None if passed else "JSON_MISMATCH"}
+    except (ValueError, KeyError) as exc:
+        return {"passed": False, "failure_code": "INVALID_JSON", "reason": str(exc)}
+
+
+def evaluate_tool_case(
+    case: dict[str, Any], calls: list[dict[str, Any]], final_output: str
+) -> dict[str, Any]:
+    expected_tool = case.get("tool")
+    if not isinstance(calls, list):
+        return {"passed": False, "failure_code": "INVALID_TOOL_CALL"}
+    if expected_tool is None:
+        ok = not calls and final_output.strip() == case.get("expected_text")
+        return {
+            "passed": ok,
+            "failure_code": None if ok else ("UNNECESSARY_TOOL_CALL" if calls else "TEXT_MISMATCH"),
+        }
+    if len(calls) != 1:
+        return {"passed": False, "failure_code": "TOOL_CALL_COUNT"}
+    call = calls[0]
+    if not isinstance(call, dict) or call.get("name") not in ALLOWED_TOOLS:
+        return {"passed": False, "failure_code": "UNKNOWN_TOOL"}
+    if call.get("name") != expected_tool:
+        return {"passed": False, "failure_code": "WRONG_TOOL"}
+    if not _same_json_value(call.get("arguments"), case.get("arguments")):
+        return {"passed": False, "failure_code": "TOOL_SCHEMA_VIOLATION"}
+    final = evaluate_json_case({"expected": case["expected"]}, final_output)
+    if not final["passed"]:
+        final["failure_code"] = "TOOL_RESULT_NOT_REFLECTED"
+    return final
+
+
+def mock_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "get_ticket":
+        if set(arguments) != {"id"} or type(arguments["id"]) is not str or arguments["id"] != "T-41":
+            raise ValueError("invalid get_ticket arguments")
+        return {"id": "T-41", "state": "open"}
+    if name == "add":
+        if set(arguments) != {"a", "b"} or any(type(arguments[k]) is not int for k in ("a", "b")):
+            raise ValueError("invalid add arguments")
+        if arguments != {"a": 9, "b": 7}:
+            raise ValueError("add arguments do not match this case")
+        return {"result": arguments["a"] + arguments["b"]}
+    raise ValueError(f"unknown tool: {name}")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("redirects are forbidden for inference requests")
+
+
+class OllamaClient:
+    def __init__(self, endpoint: str, timeout: float):
+        parsed = urllib.parse.urlparse(endpoint)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != 11434:
+            raise ValueError("Ollama endpoint must be the approved loopback URL")
+        self.endpoint = endpoint.rstrip("/")
+        self.timeout = timeout
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect()
+        )
+
+    def request(
+        self, path: str, payload: dict[str, Any] | None = None, *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        url = self.endpoint + path
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="GET" if data is None else "POST"
+        )
+        try:
+            with self.opener.open(req, timeout=timeout or self.timeout) as response:
+                body = parse_strict_json(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            raise RuntimeError(f"Ollama request failed: {exc}") from exc
+        if not isinstance(body, dict):
+            raise RuntimeError("Ollama returned a non-object response")
+        return body
+
+    def verify_identity(self, model: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if not model["digest"]:
+            raise PermissionError("approved model digest is not pinned in benchmark-tools.json")
+        payload = self.request("/api/tags")
+        match = next(
+            (item for item in payload.get("models", []) if item.get("name") in {model["tag"], model["tag"] + ":latest"}),
+            None,
+        )
+        if not match:
+            raise PermissionError(f"approved Ollama model {model['tag']!r} is not installed")
+        if match.get("digest") != model["digest"]:
+            raise PermissionError("installed model digest does not match the approved identity")
+        return match["digest"], self.request("/api/version")
+
+    def chat(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        return self.request("/api/chat", payload, timeout=timeout)
+
+
+def _tool_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_ticket",
+                "description": "Read the fixed local benchmark ticket.",
+                "parameters": {
+                    "type": "object", "properties": {"id": {"type": "string"}},
+                    "required": ["id"], "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "add",
+                "description": "Add two integers locally.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                    "required": ["a", "b"], "additionalProperties": False,
+                },
+            },
+        },
+    ]
+
+
+def _ollama_case(
+    client: OllamaClient,
+    manifest: dict[str, Any],
+    case: dict[str, Any],
+    *,
+    suite_deadline: float | None = None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    runtime = manifest["runtime"]
+    messages = [{"role": "user", "content": case["prompt"]}]
+    tool_calls: list[dict[str, Any]] = []
+    metrics: dict[str, Any] = {}
+    task_start = time.monotonic()
+    for turn in range(runtime["max_chat_turns"]):
+        remaining = runtime["task_timeout_seconds"] - (time.monotonic() - task_start)
+        if suite_deadline is not None:
+            remaining = min(remaining, suite_deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("task or suite timeout")
+        payload = {
+            "model": manifest["model"]["tag"],
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "num_ctx": runtime["context_length"],
+                "num_predict": runtime["max_output_tokens"],
+                "temperature": runtime["temperature"],
+                "seed": runtime["seed"],
+                "num_thread": runtime["threads"],
+            },
+        }
+        if case["kind"] == "tool":
+            payload["tools"] = _tool_definitions()
+        body = client.chat(payload, timeout=min(runtime["api_timeout_seconds"], remaining))
+        message = body.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("Ollama response missing message object")
+        content = message.get("content", "")
+        if not isinstance(content, str):
+            raise RuntimeError("Ollama message content is not text")
+        for key in ("prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "load_duration"):
+            if type(body.get(key)) in {int, float}:
+                if key == "load_duration":
+                    metrics.setdefault(key, body[key])
+                else:
+                    metrics[key] = metrics.get(key, 0) + body[key]
+        raw_calls = message.get("tool_calls") or []
+        if not isinstance(raw_calls, list):
+            raise RuntimeError("invalid tool_calls response")
+        if not raw_calls:
+            return content, tool_calls, metrics
+        # Validate every call before executing any tool.
+        parsed_calls = []
+        for item in raw_calls:
+            fn = item.get("function") if isinstance(item, dict) else None
+            name = fn.get("name") if isinstance(fn, dict) else None
+            arguments = fn.get("arguments") if isinstance(fn, dict) else None
+            if name not in ALLOWED_TOOLS or not isinstance(arguments, dict):
+                raise ValueError("UNKNOWN_TOOL")
+            if name != case.get("tool") or not _same_json_value(arguments, case.get("arguments")):
+                raise ValueError("TOOL_SCHEMA_VIOLATION")
+            parsed_calls.append({"name": name, "arguments": arguments})
+        if case.get("tool") is None or len(parsed_calls) != 1:
+            raise ValueError("UNNECESSARY_TOOL_CALL" if case.get("tool") is None else "TOOL_CALL_COUNT")
+        if tool_calls:
+            raise ValueError("TOOL_CALL_COUNT")
+        tool_calls.extend(parsed_calls)
+        messages.append(message)
+        for call in parsed_calls:
+            result = mock_tool(call["name"], call["arguments"])
+            messages.append({
+                "role": "tool",
+                "name": call["name"],
+                "content": json.dumps(result, separators=(",", ":")),
+            })
+    raise TimeoutError("maximum chat turns exceeded")
+
+
+def _read_host() -> dict[str, Any]:
+    info: dict[str, Any] = {"host": platform.node(), "platform": platform.platform(), "cpu": "UNKNOWN"}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                info["mem_available_bytes"] = int(line.split()[1]) * 1024
+            elif line.startswith("SwapFree:"):
+                info["swap_free_bytes"] = int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        info["mem_available_bytes"] = None
+        info["swap_free_bytes"] = None
+    return info
+
+
+def resource_stop_reason(
+    host: dict[str, Any],
+    previous_swap_free: int | None,
+    current_swap_free: int | None,
+    minimum_mem_available_bytes: int,
+) -> str | None:
+    available = host.get("mem_available_bytes")
+    if isinstance(available, int) and available < minimum_mem_available_bytes:
+        return "MemAvailable fell below the safety threshold"
+    if (
+        previous_swap_free is not None
+        and current_swap_free is not None
+        and current_swap_free < previous_swap_free
+    ):
+        return "swap use increased continuously"
+    return None
+
+
+def _preflight(manifest: dict[str, Any], output_root: Path, client: OllamaClient) -> dict[str, Any]:
+    host = _read_host()
+    free_bytes = shutil.disk_usage(output_root if output_root.exists() else output_root.parent).free
+    policy = manifest["policy"]
+    if free_bytes < policy["minimum_free_disk_gib"] * 1024**3:
+        raise PermissionError("BLOCKED: insufficient free disk space")
+    if host.get("mem_available_bytes") is None:
+        raise PermissionError("BLOCKED: MemAvailable could not be measured")
+    if host["mem_available_bytes"] < policy["minimum_mem_available_gib"] * 1024**3:
+        raise PermissionError("BLOCKED: MemAvailable is below the safety threshold")
+    digest, version = client.verify_identity(manifest["model"])
+    host["ollama_version"] = version.get("version", "UNKNOWN")
+    return {"host": host, "digest": digest}
+
+
+def _percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    values = sorted(values)
+    pos = (len(values) - 1) * p
+    lower, upper = math.floor(pos), math.ceil(pos)
+    return values[lower] if lower == upper else values[lower] * (upper - pos) + values[upper] * (pos - lower)
+
+
+def summarize(
+    details: list[dict[str, Any]],
+    *,
+    run_id: str,
+    started_at: str,
+    finished_at: str,
+    identity: dict[str, Any],
+) -> dict[str, Any]:
+    measured = [row for row in details if row.get("execution_status") == "SUCCESS"]
+    passed = sum(row.get("passed") is True for row in details)
+    failed = sum(row.get("passed") is False for row in details)
+    not_run = sum(row.get("passed") is None for row in details)
+    if len(details) == 6 and len(measured) == 6 and passed + failed == 6:
+        execution = "SUCCESS"
+        evaluation = "PASS" if passed == 6 else "FAIL"
+    elif len(details) == 6 and len(measured) == 6:
+        execution, evaluation = "SUCCESS", "INCONCLUSIVE"
+    elif measured:
+        execution, evaluation = "PARTIAL", "INCONCLUSIVE"
+    else:
+        execution, evaluation = "ERROR", "NOT_EVALUATED"
+    latencies = [row["elapsed_ms"] for row in measured if isinstance(row.get("elapsed_ms"), (int, float))]
+    row_metrics = [row.get("metrics", {}) for row in measured]
+
+    def metric_total(name: str) -> float | int | None:
+        values = [item[name] for item in row_metrics if isinstance(item.get(name), (int, float))]
+        return sum(values) if values else None
+
+    prompt_seconds = metric_total("prompt_processing_seconds")
+    input_tokens = metric_total("input_tokens")
+    output_seconds = metric_total("output_processing_seconds")
+    output_tokens = metric_total("output_tokens")
+    tool_schema_violations = sum(row.get("failure_code") == "TOOL_SCHEMA_VIOLATION" for row in details)
+    unknown_tools = sum(row.get("failure_code") == "UNKNOWN_TOOL" for row in details)
+    unnecessary_calls = sum(row.get("failure_code") == "UNNECESSARY_TOOL_CALL" for row in details)
+    return {
+        "schema_version": 1,
+        "run_id": run_id,
+        "suite_id": "lfm3-structured-tools-v1",
+        "benchmark_commit": identity.get("benchmark_commit", "UNKNOWN"),
+        "dataset_hash": identity.get("dataset_hash"),
+        "policy_hash": identity.get("policy_hash"),
+        "execution_status": execution,
+        "evaluation_status": evaluation,
+        "counts": {"passed": passed, "failed": failed, "not_run": not_run},
+        "identity": identity,
+        "comparison_identity": {
+            "dataset_hash": identity.get("dataset_hash"),
+            "policy_hash": identity.get("policy_hash"),
+            "runtime": identity.get("runtime"),
+            "backend": identity.get("backend"),
+            "host": identity.get("host"),
+            "conditions": identity.get("conditions"),
+            "model_identity": identity.get("model"),
+        },
+        "gates": {
+            "fixed_cases": {
+                "actual": passed,
+                "threshold": 6,
+                "passed": passed == 6 and failed == 0 and not_run == 0,
+                "reason": f"{passed} of 6 cases passed; {failed} failed; {not_run} not run",
+            },
+            "tool_schema_violations": {
+                "actual": tool_schema_violations,
+                "threshold": 0,
+                "passed": tool_schema_violations == 0,
+                "reason": f"observed {tool_schema_violations}; threshold 0",
+            },
+            "unknown_tool_calls": {
+                "actual": unknown_tools,
+                "threshold": 0,
+                "passed": unknown_tools == 0,
+                "reason": f"observed {unknown_tools}; threshold 0",
+            },
+            "unnecessary_tool_calls": {
+                "actual": unnecessary_calls,
+                "threshold": 0,
+                "passed": unnecessary_calls == 0,
+                "reason": f"observed {unnecessary_calls}; threshold 0",
+            },
+            "task_target_seconds": {
+                "actual": max(latencies) / 1000 if latencies else None,
+                "threshold": 30,
+                "passed": bool(latencies) and max(latencies) <= 30000,
+                "reason": (
+                    "no measured task time"
+                    if not latencies
+                    else f"max completed task was {max(latencies) / 1000:.3f}s; target 30s"
+                ),
+            },
+        },
+        "metrics": {
+            "p50_ms": _percentile(latencies, .50),
+            "p95_ms": _percentile(latencies, .95),
+            "input_tokens_per_second": input_tokens / prompt_seconds if input_tokens and prompt_seconds else None,
+            "output_tokens_per_second": output_tokens / output_seconds if output_tokens and output_seconds else None,
+            "prompt_processing_seconds": prompt_seconds,
+            "model_load_seconds": metric_total("model_load_seconds"),
+            "cpu": "UNKNOWN",
+            "mem_available_bytes": _read_host().get("mem_available_bytes"),
+            "timeouts": sum(row.get("failure_code") == "TIMEOUT" for row in details),
+            "tool_call_failures": sum(
+                row.get("failure_code") in {"UNKNOWN_TOOL", "TOOL_SCHEMA_VIOLATION", "TOOL_CALL_COUNT", "UNNECESSARY_TOOL_CALL"}
+                for row in details
+            ),
+            "tool_schema_violations": tool_schema_violations,
+            "unknown_tool_calls": unknown_tools,
+            "unnecessary_tool_calls": unnecessary_calls,
+        },
+        "started_at": started_at,
+        "finished_at": finished_at,
+    }
+
+
+def save_run(
+    output_root: Path, run_id: str, summary: dict[str, Any], details: list[dict[str, Any]]
+) -> Path:
+    run_dir = output_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with (run_dir / "details.jsonl").open("x", encoding="utf-8") as stream:
+        for row in details:
+            stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+    (run_dir / "report.md").write_text(render_report(summary, details), encoding="utf-8")
+    return run_dir
+
+
+def render_report(summary: dict[str, Any], details: list[dict[str, Any]]) -> str:
+    identity = summary.get("identity", {})
+    model = identity.get("model", {})
+    lines = [
+        f"# Benchmark report: {summary['run_id']}", "",
+        f"- Execution: **{summary['execution_status']}**",
+        f"- Evaluation: **{summary['evaluation_status']}**",
+        f"- Cases: {summary['counts']['passed']} passed, {summary['counts']['failed']} failed, {summary['counts']['not_run']} not run",
+        f"- Model: {model.get('id', 'UNKNOWN')} / {model.get('tag', 'UNKNOWN')} / {model.get('digest') or 'UNKNOWN'}",
+        f"- Runtime / backend: {identity.get('runtime', 'UNKNOWN')} / {identity.get('backend', 'UNKNOWN')}",
+        f"- Dataset / policy hash: {summary.get('dataset_hash', 'UNKNOWN')} / {summary.get('policy_hash', 'UNKNOWN')}",
+        *([f"- Block reason: {summary['block_reason']}"] if summary.get("block_reason") else []),
+        "",
+        "| Case | Execution | Evaluation | Time (ms) | Failure |",
+        "|---|---|---|---:|---|",
+    ]
+    for row in details:
+        lines.append(
+            f"| {row['case_id']} | {row['execution_status']} | "
+            f"{'PASS' if row.get('passed') is True else 'FAIL' if row.get('passed') is False else 'NOT_EVALUATED'} | "
+            f"{row.get('elapsed_ms') if row.get('elapsed_ms') is not None else 'UNKNOWN'} | {row.get('failure_code') or '—'} |"
+        )
+    lines += [
+        "", "## Performance", "",
+        f"- p50 / p95 task time: {summary['metrics']['p50_ms']} / {summary['metrics']['p95_ms']} ms",
+        f"- input / output tokens per second: {summary['metrics']['input_tokens_per_second']} / {summary['metrics']['output_tokens_per_second']}",
+        f"- prompt processing / model load: {summary['metrics']['prompt_processing_seconds']} / {summary['metrics']['model_load_seconds']} seconds",
+        f"- CPU: {summary['metrics']['cpu']}; RAM available: {summary['metrics'].get('mem_available_bytes', 'UNKNOWN')} bytes",
+        "- TTFT: NOT_MEASURED (non-streaming API)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def record_blocked_run(
+    output_root: Path,
+    manifest: dict[str, Any],
+    reason: str,
+    *,
+    run_id: str | None = None,
+) -> Path:
+    run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    now = datetime.now(timezone.utc).isoformat()
+    details = [
+        {
+            "case_id": case["id"],
+            "execution_status": "NOT_RUN",
+            "passed": None,
+            "elapsed_ms": None,
+            "failure_code": "BLOCKED",
+        }
+        for case in manifest["cases"]
+    ]
+    summary = summarize(
+        details,
+        run_id=run_id,
+        started_at=now,
+        finished_at=now,
+        identity={
+            "model": manifest["model"],
+            "runtime": manifest["runtime"]["name"],
+            "backend": "UNKNOWN",
+            "runtime_version": "UNKNOWN",
+            "host": _read_host(),
+            "conditions": {
+                key: manifest["runtime"][key] for key in sorted(manifest["runtime"])
+            },
+            "dataset_hash": _manifest_part_hash(manifest, "cases"),
+            "policy_hash": _manifest_part_hash(manifest, "policy"),
+            "benchmark_commit": _git_head(),
+        },
+    )
+    summary["execution_status"] = "BLOCKED"
+    summary["evaluation_status"] = "NOT_EVALUATED"
+    summary["block_reason"] = reason
+    return save_run(output_root, run_id, summary, details)
+
+
+def compare_runs(latest: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
+    if baseline is None:
+        return {"status": "NO_BASELINE", "performance_regression_judged": False}
+    left = latest.get("comparison_identity", {})
+    right = baseline.get("comparison_identity", {})
+    keys = (
+        "dataset_hash", "policy_hash", "runtime", "backend", "host", "conditions", "model_identity"
+    )
+    differences = {key: {"latest": left.get(key), "baseline": right.get(key)} for key in keys if left.get(key) != right.get(key)}
+    latency: dict[str, Any] = {}
+    for key in ("p50_ms", "p95_ms"):
+        current = latest.get("metrics", {}).get(key)
+        previous = baseline.get("metrics", {}).get(key)
+        if isinstance(current, (int, float)) and isinstance(previous, (int, float)):
+            latency[key] = {
+                "latest": current,
+                "baseline": previous,
+                "delta": current - previous,
+                "change_percent": ((current - previous) / previous * 100) if previous else None,
+            }
+        else:
+            latency[key] = {"latest": current, "baseline": previous, "delta": None, "change_percent": None}
+    latest_counts = latest.get("counts", {})
+    baseline_counts = baseline.get("counts", {})
+    quality = {
+        "latest_status": latest.get("evaluation_status", "NOT_EVALUATED"),
+        "baseline_status": baseline.get("evaluation_status", "NOT_EVALUATED"),
+        "passed_cases_delta": (
+            latest_counts["passed"] - baseline_counts["passed"]
+            if isinstance(latest_counts.get("passed"), int) and isinstance(baseline_counts.get("passed"), int)
+            else None
+        ),
+    }
+    comparable = not differences
+    return {
+        "status": "COMPARABLE" if comparable else "REFERENCE_ONLY",
+        "differences": differences,
+        "latency": latency,
+        "quality": quality,
+        "performance_regression_judged": comparable and any(
+            latency[key]["delta"] is not None for key in ("p50_ms", "p95_ms")
+        ),
+        "latest_run_id": latest.get("run_id"),
+        "baseline_run_id": baseline.get("run_id"),
+    }
+
+
+def _load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    summary = parse_strict_json((run_dir / "summary.json").read_text(encoding="utf-8"))
+    details = [
+        parse_strict_json(line)
+        for line in (run_dir / "details.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    return summary, details
+
+
+def _latest_run(results: Path) -> Path | None:
+    candidates = []
+    if not results.is_dir():
+        return None
+    for path in results.iterdir():
+        if path.is_dir() and (path / "summary.json").is_file():
+            candidates.append(path)
+    return max(candidates, key=lambda path: (path / "summary.json").stat().st_mtime_ns) if candidates else None
+
+
+def _run_suite(manifest: dict[str, Any], client: OllamaClient, results: Path) -> int:
+    started = datetime.now(timezone.utc).isoformat()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    details: list[dict[str, Any]] = []
+    try:
+        preflight = _preflight(manifest, results, client)
+    except PermissionError as exc:
+        try:
+            run_dir = record_blocked_run(results, manifest, str(exc))
+            print(f"BLOCKED: {run_dir}: {exc}", file=sys.stderr)
+        except Exception as record_exc:
+            print(f"BLOCKED: {exc}; unable to save run: {record_exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        try:
+            run_dir = record_blocked_run(results, manifest, f"preflight failed: {type(exc).__name__}")
+            print(f"BLOCKED: {run_dir}: preflight failed", file=sys.stderr)
+        except Exception as record_exc:
+            print(f"BLOCKED: preflight failed: {exc}; unable to save run: {record_exc}", file=sys.stderr)
+        return 2
+    suite_start = time.monotonic()
+    suite_deadline = suite_start + manifest["runtime"]["suite_timeout_seconds"]
+    swap_drop_count = 0
+    previous_swap_free = preflight["host"].get("swap_free_bytes")
+    safety_stop_reason = None
+    try:
+        # One warmup request, intentionally excluded from details and all aggregates.
+        client.chat({
+            "model": manifest["model"]["tag"],
+            "messages": [{"role": "user", "content": "Return exactly OK."}],
+            "stream": False,
+            "options": {
+                "num_ctx": manifest["runtime"]["context_length"],
+                "num_predict": manifest["runtime"]["max_output_tokens"],
+                "temperature": manifest["runtime"]["temperature"],
+                "seed": manifest["runtime"]["seed"],
+                "num_thread": manifest["runtime"]["threads"],
+            },
+        })
+    except Exception as exc:
+        print(f"BLOCKED: warmup failed: {exc}", file=sys.stderr)
+        return 2
+    for case in manifest["cases"]:
+        row: dict[str, Any] = {
+            "case_id": case["id"], "execution_status": "ERROR", "passed": None,
+            "elapsed_ms": None, "failure_code": None,
+        }
+        start = time.monotonic()
+        if time.monotonic() >= suite_deadline:
+            row.update({"execution_status": "NOT_RUN", "failure_code": "SUITE_TIMEOUT"})
+            details.append(row)
+            continue
+        try:
+            output, calls, raw_metrics = _ollama_case(
+                client, manifest, case, suite_deadline=suite_deadline
+            )
+            grade = (
+                evaluate_json_case(case, output)
+                if case["kind"] == "json"
+                else evaluate_tool_case(case, calls, output)
+            )
+            row.update({
+                "execution_status": "SUCCESS",
+                "passed": grade["passed"],
+                "failure_code": grade.get("failure_code"),
+                "metrics": _normalized_metrics(raw_metrics),
+            })
+        except TimeoutError as exc:
+            row.update({"execution_status": "ERROR", "failure_code": "TIMEOUT", "error": str(exc)})
+        except ValueError as exc:
+            reason = str(exc)
+            row.update({
+                "execution_status": "SUCCESS",
+                "passed": False,
+                "failure_code": reason if reason in {
+                    "UNKNOWN_TOOL", "TOOL_SCHEMA_VIOLATION", "TOOL_CALL_COUNT", "UNNECESSARY_TOOL_CALL"
+                } else "INVALID_RESPONSE",
+            })
+        except Exception as exc:
+            row.update({"execution_status": "ERROR", "failure_code": "REQUEST_ERROR", "error": type(exc).__name__})
+        finally:
+            row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 3)
+            details.append(row)
+        current_host = _read_host()
+        current_swap_free = current_host.get("swap_free_bytes")
+        reason = resource_stop_reason(
+            current_host,
+            previous_swap_free,
+            current_swap_free,
+            manifest["policy"]["minimum_mem_available_gib"] * 1024**3,
+        )
+        if reason == "swap use increased continuously":
+            swap_drop_count += 1
+            if swap_drop_count < 2:
+                reason = None
+        elif current_swap_free is not None:
+            swap_drop_count = 0
+        previous_swap_free = current_swap_free
+        if reason:
+            safety_stop_reason = reason
+            details.extend(
+                {
+                    "case_id": remaining_case["id"],
+                    "execution_status": "NOT_RUN",
+                    "passed": None,
+                    "elapsed_ms": None,
+                    "failure_code": "SAFETY_STOP",
+                }
+                for remaining_case in manifest["cases"][len(details):]
+            )
+            break
+    finished = datetime.now(timezone.utc).isoformat()
+    identity = {
+        "model": manifest["model"],
+        "runtime": manifest["runtime"]["name"],
+        "backend": "UNKNOWN",
+        "ollama_version": preflight["host"].get("ollama_version", "UNKNOWN"),
+        "host": preflight["host"],
+        "dataset_hash": _manifest_part_hash(manifest, "cases"),
+        "policy_hash": _manifest_part_hash(manifest, "policy"),
+            "conditions": {key: manifest["runtime"][key] for key in sorted(manifest["runtime"])},
+        "benchmark_commit": _git_head(),
+    }
+    summary = summarize(details, run_id=run_id, started_at=started, finished_at=finished, identity=identity)
+    if safety_stop_reason:
+        summary["execution_status"] = "BLOCKED"
+        summary["evaluation_status"] = "NOT_EVALUATED"
+        summary["block_reason"] = safety_stop_reason
+    try:
+        run_dir = save_run(results, run_id, summary, details)
+    except FileExistsError:
+        print("ERROR: run output already exists; refusing overwrite", file=sys.stderr)
+        return 2
+    print(f"{summary['execution_status']} / {summary['evaluation_status']}: {run_dir}")
+    return 0 if summary["execution_status"] == "SUCCESS" else 2
+
+
+def _normalized_metrics(raw: dict[str, Any]) -> dict[str, Any]:
+    def seconds(name: str) -> float | None:
+        val = raw.get(name)
+        return val / 1_000_000_000 if isinstance(val, (int, float)) else None
+    prompt_n, output_n = raw.get("prompt_eval_count"), raw.get("eval_count")
+    prompt_s, output_s = seconds("prompt_eval_duration"), seconds("eval_duration")
+    return {
+        "input_tokens": prompt_n,
+        "output_tokens": output_n,
+        "prompt_processing_seconds": prompt_s,
+        "output_processing_seconds": output_s,
+        "model_load_seconds": seconds("load_duration"),
+        "input_tokens_per_second": prompt_n / prompt_s if prompt_n and prompt_s else None,
+        "output_tokens_per_second": output_n / output_s if output_n and output_s else None,
+        "ttft": "NOT_MEASURED",
+    }
+
+
+def _manifest_part_hash(manifest: dict[str, Any], key: str) -> str:
+    return _canonical_hash(manifest[key])
+
+
+def _git_head() -> str:
+    try:
+        import subprocess
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True, timeout=2
+        ).strip()
+    except Exception:
+        return "UNKNOWN"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("benchmark", "benchmark-tools", "report", "compare", "test"))
+    parser.add_argument("--results", type=Path, default=Path("results"))
+    parser.add_argument("--baseline", help="baseline run ID for offline compare")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    args = parser.parse_args(argv)
+    if args.command == "test":
+        import unittest
+        suite = unittest.defaultTestLoader.discover("tests")
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    if args.command in {"benchmark", "benchmark-tools"}:
+        try:
+            manifest = load_manifest(args.manifest)
+            runtime = manifest["runtime"]
+            client = OllamaClient(runtime["endpoint"], runtime["api_timeout_seconds"])
+        except Exception as exc:
+            print(f"configuration rejected: {exc}", file=sys.stderr)
+            return 2
+        return _run_suite(manifest, client, args.results)
+    latest_dir = _latest_run(args.results)
+    if latest_dir is None:
+        print("NO_RESULTS")
+        return 2
+    latest, details = _load_run(latest_dir)
+    if args.command == "report":
+        report = render_report(latest, details)
+        (latest_dir / "report.md").write_text(report, encoding="utf-8")
+        print(report, end="")
+        return 0
+    baseline = None
+    if args.baseline:
+        if not args.baseline or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_T" for char in args.baseline):
+            print("baseline run ID is invalid", file=sys.stderr)
+            return 2
+        path = args.results / args.baseline
+        if (path / "summary.json").is_file():
+            baseline, _ = _load_run(path)
+    comparison = compare_runs(latest, baseline)
+    if args.baseline and baseline is None:
+        comparison = {"status": "NO_BASELINE", "performance_regression_judged": False}
+    print(json.dumps(comparison, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

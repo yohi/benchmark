@@ -1,0 +1,18 @@
+.PHONY: benchmark benchmark-tools report compare test
+TMPDIR ?= /dev/shm
+RESULTS ?= results
+
+benchmark:
+	python3 benchmark_tools.py benchmark --results "$(RESULTS)"
+
+benchmark-tools:
+	python3 benchmark_tools.py benchmark-tools --results "$(RESULTS)"
+
+report:
+	python3 benchmark_tools.py report --results "$(RESULTS)"
+
+compare:
+	python3 benchmark_tools.py compare --results "$(RESULTS)" $(if $(BASELINE),--baseline "$(BASELINE)")
+
+test:
+	TMPDIR="$(TMPDIR)" python3 -m unittest discover -s tests -v
