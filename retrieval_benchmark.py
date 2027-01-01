@@ -934,7 +934,7 @@ def load_fixed_workload(repo: Path, config: dict[str, Any]) -> tuple[list[dict[s
         if (
             not isinstance(query.get("query"), str)
             or not isinstance(query.get("candidates"), list)
-            or not 0 <= len(query["candidates"]) <= 20
+            or len(query["candidates"]) > 20
             or not 1 <= case["line"] <= len(source_lines)
             or case["anchor"] not in source_lines[case["line"] - 1]
         ):
