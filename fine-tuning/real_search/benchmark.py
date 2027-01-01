@@ -199,11 +199,15 @@ def model_identity(path):
             if f.is_file() and ".cache" not in f.relative_to(path).parts}
 
 
-def scorer(path, generic, threads, batch, max_length):
+def scorer(path, generic, threads, batch, max_length, *, tokenizer_path=None):
     import torch
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
     torch.set_num_threads(threads)
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_path or path,
+        local_files_only=True,
+        trust_remote_code=False,
+    )
     model = AutoModelForSequenceClassification.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, use_safetensors=True).eval()
     if generic:

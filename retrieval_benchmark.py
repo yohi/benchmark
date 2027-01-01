@@ -588,6 +588,34 @@ def run_embedding_model(
                 raise TimeoutError(f"embedding query deadline exceeded: {case['id']}")
         except ResourceGuardStop as exc:
             return _embedding_resource_block(model, cases, str(exc), details, ranks, recovered)
+        except TimeoutError as exc:
+            ranks.append(None)
+            details.append({
+                "case_id": case["id"],
+                "execution_status": "ERROR",
+                "rank": None,
+                "elapsed_ms": round((clock() - started) * 1000, 3),
+                "failure_code": "TIMEOUT",
+                "reason": str(exc),
+            })
+            remaining = len(cases) - index - 1
+            ranks.extend([None] * remaining)
+            details.extend(_not_run_cases(cases, index + 1, "MODEL_TIMEOUT"))
+            break
+        except Exception as exc:
+            ranks.append(None)
+            details.append({
+                "case_id": case["id"],
+                "execution_status": "ERROR",
+                "rank": None,
+                "elapsed_ms": round((clock() - started) * 1000, 3),
+                "failure_code": type(exc).__name__,
+                "reason": f"embedding query failed: {type(exc).__name__}",
+            })
+            remaining = len(cases) - index - 1
+            ranks.extend([None] * remaining)
+            details.extend(_not_run_cases(cases, index + 1, "PREVIOUS_CASE_FAILED"))
+            break
         ranks.append(rank)
         hit_at_50 += rank is not None and rank <= 50
         hit_at_100 += rank is not None and rank <= 100
@@ -606,12 +634,13 @@ def run_embedding_model(
                 return _embedding_resource_block(model, cases, str(exc), details, ranks, recovered)
     if len(ranks) != len(cases) or any(row["execution_status"] != "SUCCESS" for row in details):
         completed = sum(row["execution_status"] == "SUCCESS" for row in details)
+        failed = sum(row["execution_status"] == "ERROR" for row in details)
         return {
             "model_id": model["id"], "execution_status": "PARTIAL",
             "evaluation_status": "INCONCLUSIVE", "completed_cases": completed,
-            "failed_cases": 0, "not_run_cases": len(cases) - completed,
+            "failed_cases": failed, "not_run_cases": len(cases) - completed - failed,
             "metrics": {}, "details": details, "recovered_case_ids": recovered,
-            "measurement_source": measurement_source,
+            "measurement_source": measurement_source, "ranks": ranks,
         }
     metrics = evaluate_ranks(ranks)
     metrics.update({
@@ -765,7 +794,9 @@ def load_registry(path: Path = CONFIG) -> dict[str, Any]:
                     or ".." in Path(model["model_file"]).parts
                 ):
                     raise ValueError("approved ONNX model must pin a safe model file")
-            if model["tag"] is not None or model["digest"] is not None and model["runtime"] != "ollama":
+            if model["runtime"] != "ollama" and (
+                model["tag"] is not None or model["digest"] is not None
+            ):
                 raise ValueError("runtime identity fields conflict")
         elif any(
             model[field] is not None
@@ -824,24 +855,18 @@ def first_rank(candidates: list[dict[str, Any]], case: dict[str, Any]) -> int | 
     return existing_first_rank(candidates, case)
 
 
-def normalize_onnx_scores(output: Any, candidate_count: int) -> list[float]:
+def validate_onnx_logits(output: Any, candidate_count: int) -> list[float]:
     if not isinstance(output, (list, tuple)) or len(output) != candidate_count:
         raise ValueError("ONNX output count does not match candidate count")
-    scores: list[float] = []
+    logits: list[float] = []
     for row in output:
         if not isinstance(row, (list, tuple)) or len(row) != 1:
             raise ValueError("ONNX reranker must return exactly one logit per candidate")
         value = row[0]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError("ONNX reranker returned a non-finite or non-numeric logit")
-        # Model cards define one relevance logit; sigmoid is monotonic and keeps
-        # the documented score interpretation without changing candidate order.
-        if value >= 0:
-            scores.append(1.0 / (1.0 + math.exp(-value)))
-        else:
-            exp_value = math.exp(value)
-            scores.append(exp_value / (1.0 + exp_value))
-    return scores
+        logits.append(float(value))
+    return logits
 
 
 def _blocked(reason: str) -> dict[str, Any]:
@@ -985,7 +1010,7 @@ def build_onnx_reranker(model: dict[str, Any], *, threads: int, max_length: int)
             if time.monotonic() > deadline:
                 raise TimeoutError("reranker query deadline exceeded")
             raw = logits[0].tolist()
-            scores.extend(normalize_onnx_scores(raw, 1))
+            scores.extend(validate_onnx_logits(raw, 1))
         return scores, truncated
 
     return infer
@@ -1000,7 +1025,14 @@ def build_student_reranker(model: dict[str, Any], *, threads: int, max_length: i
         raise PermissionError("Student model identity hash mismatch")
     if _tree_digest(tokenizer_path) != model["tokenizer_sha256"]:
         raise PermissionError("Student tokenizer identity hash mismatch")
-    infer_student = scorer(str(path), False, threads, 1, max_length)
+    infer_student = scorer(
+        str(path),
+        False,
+        threads,
+        1,
+        max_length,
+        tokenizer_path=str(tokenizer_path),
+    )
 
     def infer(query: str, candidates: list[dict[str, Any]], deadline: float) -> list[float]:
         if time.monotonic() >= deadline:
@@ -1052,7 +1084,12 @@ def ollama_embed_texts(
 ) -> list[list[float]]:
     response = client.request(
         "/api/embed",
-        {"model": model["tag"], "input": texts, "truncate": False},
+        {
+            "model": model["tag"],
+            "input": texts,
+            "truncate": False,
+            "options": {"num_gpu": 0},
+        },
         deadline=deadline,
     )
     vectors = response.get("embeddings")
@@ -1168,6 +1205,21 @@ def _model_failure(status: str, reason: str, model_id: str) -> dict[str, Any]:
     }
 
 
+def _blocked_model_suite(
+    model_results: dict[str, dict[str, Any]],
+    reason: str,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        **_blocked(reason),
+        "not_run_cases": sum(
+            result["not_run_cases"] for result in model_results.values()
+        ),
+        "models": model_results,
+        **extra,
+    }
+
+
 def _finish_reranker_models(
     model_results: dict[str, dict[str, Any]],
     policy: dict[str, Any],
@@ -1212,9 +1264,6 @@ def _finish_reranker_models(
 def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
     conditions = config["policy"]["reranking"]
     suite_deadline = time.monotonic() + conditions["suite_timeout_seconds"]
-    missing = _fixed_assets_status(config)
-    if missing:
-        return {**_blocked(missing), "models": {}}
     rerankers = [
         model for model in config["models"]
         if model["id"] in {
@@ -1222,6 +1271,12 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
             "bge-v2-m3-onnx-int8", "student-v2",
         }
     ]
+    missing = _fixed_assets_status(config)
+    if missing:
+        return _finish_reranker_models({
+            model["id"]: _model_failure("BLOCKED", missing, model["id"])
+            for model in rerankers
+        }, conditions)
     if not os.environ.get("NEXUS_RETRIEVAL_REPO"):
         return _finish_reranker_models({
             model["id"]: _model_failure("BLOCKED", "owner-designated fixed Nexus checkout is not configured", model["id"])
@@ -1260,6 +1315,9 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
             }, config["policy"]["reranking"])
     resource_stop_reason = None
     for model in rerankers:
+        # Drop the previous adapter closure before the next preflight/build.
+        # It may retain an ONNX session, model, and tokenizer in memory.
+        infer = None
         if resource_stop_reason:
             model_results[model["id"]] = _reranker_not_run(
                 model["id"],
@@ -1358,24 +1416,24 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
         if model["id"] in {"embeddinggemma-2-270m-q8_0-text", "bge-m3"}
     ]
     if missing:
-        return {**_blocked(missing), "models": {
+        return _blocked_model_suite({
             model["id"]: _model_failure("BLOCKED", missing, model["id"])
             for model in embed_models
-        }}
+        }, missing)
     corpus_config = config["corpus"]
     if not corpus_config["owner_approved_complete"]:
         reason = "complete owner-approved common corpus manifest is unavailable"
-        return {**_blocked(reason), "models": {
+        return _blocked_model_suite({
             model["id"]: _model_failure("BLOCKED", reason, model["id"])
             for model in embed_models
-        }}
+        }, reason)
     repo_value = os.environ.get("NEXUS_RETRIEVAL_REPO")
     if not repo_value:
         reason = "owner-designated fixed Nexus checkout is not configured"
-        return {**_blocked(reason), "models": {
+        return _blocked_model_suite({
             model["id"]: _model_failure("BLOCKED", reason, model["id"])
             for model in embed_models
-        }}
+        }, reason)
     manifest_path = _asset_root() / corpus_config["manifest_path"]
     try:
         raw_manifest = benchmark_tools.parse_strict_json(manifest_path.read_text(encoding="utf-8"))
@@ -1394,10 +1452,10 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
         _, workload = load_fixed_workload(Path(repo_value), config)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         reason = f"corpus/source identity rejected: {type(exc).__name__}"
-        return {**_blocked(reason), "models": {
+        return _blocked_model_suite({
             model["id"]: _model_failure("BLOCKED", reason, model["id"])
             for model in embed_models
-        }}
+        }, reason)
     conditions = config["policy"]["embedding"]
     model_results = {}
     approved = [model for model in embed_models if model["approved"]]
@@ -1598,10 +1656,17 @@ def render_retrieval_report(summary: dict[str, Any], details: list[dict[str, Any
                 f"{item.get('reason', '—')} |"
             )
     if details:
-        lines += ["", "## Case details", "", "| Sub-suite | Case | Status | Rank | Error |", "|---|---|---|---:|---|"]
+        lines += [
+            "",
+            "## Case details",
+            "",
+            "| Sub-suite | Model | Case | Status | Rank | Error |",
+            "|---|---|---|---|---:|---|",
+        ]
         for row in details:
             lines.append(
-                f"| {row.get('sub_suite', 'UNKNOWN')} | {row.get('case_id', 'UNKNOWN')} | "
+                f"| {row.get('sub_suite', 'UNKNOWN')} | {row.get('model_id', '—')} | "
+                f"{row.get('case_id', 'UNKNOWN')} | "
                 f"{row.get('execution_status', 'UNKNOWN')} | {row.get('rank', 'UNKNOWN')} | "
                 f"{row.get('failure_code') or '—'} |"
             )
