@@ -320,8 +320,9 @@ def _evaluate_noul(answer: dict[str, Any], expected: Any) -> dict[str, Any]:
         "correct": correct(prediction, expected, "noul"),
         "confidence": None,
         "confidence_provenance": DERIVED_DECISION_PROBABILITY,
-        "decision_probability": selected,
-        "noul_probability": probability,
+        "decision_probability": float(selected),
+        # JSON-compatible float for storage only; the decision above used the exact value.
+        "noul_probability": float(probability),
     }
 
 
@@ -866,6 +867,16 @@ def _terminate_owned(process: subprocess.Popen[bytes]) -> None:
             process.wait(timeout=5)
 
 
+def _planned_by_type(dataset: list[dict[str, Any]]) -> dict[str, int]:
+    """Planned decisions per question type, counted from the fixed dataset."""
+    counts: dict[str, int] = {}
+    for case in dataset:
+        for question in case["questions"].values():
+            qtype = str(question.get("type"))
+            counts[qtype] = counts.get(qtype, 0) + 1
+    return counts
+
+
 def _phase_rows(
     model_id: str,
     phase: str,
@@ -1060,7 +1071,11 @@ def _phase_rows(
         ),
     })
     metrics.update(
-        summarize_typed(metrics_details, THRESHOLDS if phase == "golden" else [0.5])
+        summarize_typed(
+            metrics_details,
+            THRESHOLDS if phase == "golden" else [0.5],
+            _planned_by_type(dataset),
+        )
     )
     return details, metrics
 
@@ -1189,10 +1204,15 @@ def _render_decision_report(summary: dict[str, Any], details: list[dict[str, Any
         if by_type is None:
             lines.append("- Typed breakdown: NOT_RECORDED")
             continue
-        lines.extend(["| Question type | Decisions | Accuracy | Provenance |", "|---|---:|---:|---|"])
+        lines.extend([
+            "| Question type | Planned | Scored | Unscored | Accuracy | Provenance |",
+            "|---|---:|---:|---:|---:|---|",
+        ])
         for qtype, value in by_type.items():
             lines.append(
-                f"| {qtype} | {value['decisions']} | {show(value['accuracy'])} | {', '.join(value['provenance'])} |"
+                f"| {qtype} | {show(value.get('planned', 'NOT_RECORDED'))} | {value['decisions']} | "
+                f"{show(value.get('unscored', 'NOT_RECORDED'))} | {show(value['accuracy'])} | "
+                f"{value['provenance'] if isinstance(value['provenance'], str) else ', '.join(value['provenance'])} |"
             )
         by_provenance = item.get("thresholds_by_provenance", {})
         for provenance in (NATIVE_CONFIDENCE, DERIVED_DECISION_PROBABILITY):
@@ -1201,7 +1221,8 @@ def _render_decision_report(summary: dict[str, Any], details: list[dict[str, Any
             value = by_provenance[provenance]
             lines.extend([
                 "",
-                f"Provenance `{provenance}` ({value['decisions']} decisions)",
+                f"Provenance `{provenance}` (planned {show(value.get('planned', 'NOT_RECORDED'))}, "
+                f"scored {value['decisions']}, unscored {show(value.get('unscored', 'NOT_RECORDED'))})",
                 "",
                 "| Threshold | Accepted | Errors | Coverage | Accepted accuracy |",
                 "|---:|---:|---:|---:|---:|",

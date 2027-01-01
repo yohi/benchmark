@@ -1506,7 +1506,7 @@ class DecisionTypedEvaluationTests(unittest.TestCase):
              "correct": False, "confidence": None, "expected": True, "prediction": True,
              "confidence_provenance": "DERIVED_DECISION_PROBABILITY", "decision_probability": 0.6},
         ]
-        typed = summarize_typed(rows, [0.5, 0.9])
+        typed = summarize_typed(rows, [0.5, 0.9], {"choice": 1, "noul": 1})
         native = typed["thresholds_by_provenance"]["NATIVE_CONFIDENCE"]
         derived = typed["thresholds_by_provenance"]["DERIVED_DECISION_PROBABILITY"]
         self.assertEqual(native["decisions"], 1)
@@ -1515,7 +1515,7 @@ class DecisionTypedEvaluationTests(unittest.TestCase):
         self.assertEqual(derived["thresholds"]["0.5"]["accepted"], 1)
         self.assertEqual(derived["thresholds"]["0.5"]["accepted_errors"], 1)
         self.assertEqual(derived["thresholds"]["0.9"]["accepted"], 0)
-        self.assertEqual(typed["by_question_type"]["noul"]["provenance"], ["DERIVED_DECISION_PROBABILITY"])
+        self.assertEqual(typed["by_question_type"]["noul"]["provenance"], "DERIVED_DECISION_PROBABILITY")
         self.assertEqual(typed["by_question_type"]["choice"]["accuracy"], 1.0)
 
     def test_native_choice_results_match_the_existing_aggregation(self):
@@ -1527,7 +1527,7 @@ class DecisionTypedEvaluationTests(unittest.TestCase):
             for i in range(10)
         ]
         existing = summarize_provider(rows, "m", [0.5, 0.7, 0.9], expected_decisions=10)
-        typed = summarize_typed(rows, [0.5, 0.7, 0.9])
+        typed = summarize_typed(rows, [0.5, 0.7, 0.9], {"choice": 10})
         self.assertEqual(
             typed["thresholds_by_provenance"]["NATIVE_CONFIDENCE"]["thresholds"],
             {key: {k: v for k, v in value.items() if k != "escalation_rate"}
@@ -1550,6 +1550,141 @@ class DecisionTypedEvaluationTests(unittest.TestCase):
         report = decision_benchmark._render_decision_report(legacy, [])
         self.assertIn("UNKNOWN (saved before decision-typed-v2)", report)
         self.assertIn("Typed breakdown: NOT_RECORDED", report)
+
+
+class DecisionDenominatorAndBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _row(case, qtype, correct, confidence=None, provenance="NATIVE_CONFIDENCE", dp=None):
+        return {"model": "m", "case_id": case, "pass": 1, "latency_ms": 1.0, "type": qtype,
+                "correct": correct, "confidence": confidence, "expected": True, "prediction": True,
+                "confidence_provenance": provenance, "decision_probability": dp}
+
+    def test_coverage_uses_planned_decisions_and_unscored_never_count_as_errors(self):
+        rows = [self._row("c1", "choice", True, 0.9), self._row("c2", "choice", True, 0.9),
+                self._row("c3", "choice", False, 0.6)]
+        typed = summarize_typed(rows, [0.5], {"choice": 5})
+        item = typed["by_question_type"]["choice"]
+        self.assertEqual((item["planned"], item["decisions"], item["unscored"]), (5, 3, 2))
+        accepted = item["thresholds"]["0.5"]
+        self.assertEqual((accepted["accepted"], accepted["accepted_errors"]), (3, 1))
+        self.assertEqual(accepted["coverage"], 0.6)
+        self.assertEqual(accepted["accuracy"], round(2 / 3, 6))
+
+    def test_full_success_uses_the_planned_count_as_denominator(self):
+        rows = [self._row(f"c{i}", "choice", True, 0.9) for i in range(3)]
+        typed = summarize_typed(rows, [0.5], {"choice": 3})
+        self.assertEqual(typed["by_question_type"]["choice"]["unscored"], 0)
+        self.assertEqual(typed["by_question_type"]["choice"]["thresholds"]["0.5"]["coverage"], 1.0)
+
+    def test_all_missing_keeps_the_planned_type_visible_with_zero_coverage(self):
+        typed = summarize_typed([], [0.5], {"score": 4, "choice": 2})
+        score = typed["by_question_type"]["score"]
+        self.assertEqual((score["planned"], score["decisions"], score["unscored"]), (4, 0, 4))
+        self.assertIsNone(score["accuracy"])
+        self.assertEqual(score["thresholds"]["0.5"]["coverage"], 0.0)
+        self.assertEqual(score["thresholds"]["0.5"]["accepted"], 0)
+        self.assertIn("choice", typed["by_question_type"])
+
+    def test_mixed_provenance_groups_keep_separate_denominators(self):
+        rows = [
+            self._row("c1", "choice", True, 0.95),
+            self._row("n1", "noul", False, None, "DERIVED_DECISION_PROBABILITY", 0.6),
+            self._row("n2", "noul", True, None, "DERIVED_DECISION_PROBABILITY", 0.9),
+        ]
+        typed = summarize_typed(rows, [0.5], {"choice": 2, "noul": 3})
+        native = typed["thresholds_by_provenance"]["NATIVE_CONFIDENCE"]
+        derived = typed["thresholds_by_provenance"]["DERIVED_DECISION_PROBABILITY"]
+        self.assertEqual((native["planned"], native["decisions"], native["unscored"]), (2, 1, 1))
+        self.assertEqual((derived["planned"], derived["decisions"], derived["unscored"]), (3, 2, 1))
+        self.assertEqual(native["thresholds"]["0.5"]["coverage"], 0.5)
+        self.assertEqual(derived["thresholds"]["0.5"]["coverage"], round(2 / 3, 6))
+        self.assertEqual(derived["thresholds"]["0.5"]["accepted_errors"], 1)
+
+    def test_scored_more_than_planned_is_rejected(self):
+        rows = [self._row("c1", "choice", True, 0.9), self._row("c2", "choice", True, 0.9)]
+        with self.assertRaisesRegex(ValueError, "cannot exceed planned"):
+            summarize_typed(rows, [0.5], {"choice": 1})
+
+    def test_noul_boundary_is_exact_on_the_real_json_decimal_path(self):
+        question = {"type": "noul"}
+        cases = [
+            ("0.49999999999999999999", False),  # just below 0.5: must not round up to True
+            ("0.5", True),
+            ("0.50000000000000000001", True),   # just above 0.5
+        ]
+        for literal, prediction in cases:
+            with self.subTest(literal=literal):
+                body = decision_benchmark._strict_json('{"noul": %s}' % literal)
+                self.assertIs(type(body["noul"]), Decimal)
+                row = evaluate_answer(question, body, prediction)
+                self.assertEqual(row["prediction"], prediction)
+                self.assertTrue(row["correct"])
+                self.assertIsInstance(row["noul_probability"], float)
+                self.assertIsNone(row["confidence"])
+                json.dumps(row)  # stored values stay JSON-compatible
+
+    def test_noul_boundary_decision_rejects_invalid_and_keeps_float_storage(self):
+        question = {"type": "noul"}
+        for value in ("0.5", True, None, float("nan"), Decimal("NaN"), 1.0000001, -0.1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                evaluate_answer(question, {"noul": value}, True)
+        self.assertEqual(evaluate_answer(question, {"noul": Decimal("0.25")}, False)["noul_probability"], 0.25)
+
+    def test_saved_typed_summary_regenerates_the_same_report(self):
+        rows = [self._row("c1", "choice", True, 0.9), self._row("c2", "choice", False, 0.6)]
+        typed = summarize_typed(rows, [0.5, 0.9], {"choice": 3})
+        summary = {
+            "run_id": "regen", "execution_status": "PARTIAL", "evaluation_status": "INCONCLUSIVE",
+            "identity": {"model": {"model_id": "m"}, "runtime": "llama.cpp",
+                         "runtime_version": "b1", "backend": "CPU"},
+            "metrics": {}, "phases": {
+                "smoke": {"status": "PARTIAL", "requests": 1, "expected": 3, "correct": 1,
+                          "failed": 0, "not_run": 1, "warm_p50_ms": None, "reason": "x", **typed},
+                "golden": {"status": "NOT_RUN", "requests": 0, "expected": 0, "correct": 0,
+                           "failed": 0, "not_run": 0, "warm_p50_ms": None, "reason": "x"},
+            },
+        }
+        first = decision_benchmark._render_decision_report(summary, rows)
+        saved = json.loads(json.dumps(summary))  # round trip through the saved JSON form
+        self.assertEqual(decision_benchmark._render_decision_report(saved, rows), first)
+        self.assertIn("| choice | 3 | 2 | 1 |", first)
+
+    def test_legacy_typed_summary_without_planned_still_renders(self):
+        legacy_type = {"decisions": 2, "accuracy": 0.5, "provenance": ["NATIVE_CONFIDENCE"],
+                       "thresholds": {}}
+        summary = {
+            "run_id": "legacy", "execution_status": "PARTIAL", "evaluation_status": "INCONCLUSIVE",
+            "identity": {"model": {"model_id": "m"}, "runtime": "llama.cpp",
+                         "runtime_version": "b1", "backend": "CPU"},
+            "metrics": {}, "phases": {
+                "smoke": {"status": "PARTIAL", "requests": 1, "expected": 3, "correct": 1,
+                          "failed": 0, "not_run": 1, "warm_p50_ms": None, "reason": "x",
+                          "by_question_type": {"choice": legacy_type}},
+                "golden": {"status": "NOT_RUN", "requests": 0, "expected": 0, "correct": 0,
+                           "failed": 0, "not_run": 0, "warm_p50_ms": None, "reason": "x"},
+            },
+        }
+        report = decision_benchmark._render_decision_report(summary, [])
+        self.assertIn("| choice | NOT_RECORDED | 2 | NOT_RECORDED | 0.5 |", report)
+
+    def test_runner_counts_planned_decisions_from_the_fixed_dataset_after_schema_failure(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = DecisionContractTests._approved_fixture_config(self, temporary_directory)
+
+            def transport(url, payload, **kwargs):
+                response = DecisionContractTests._expected_response(config, payload)
+                if payload["state"].get("ticket", "").startswith("I was charged"):
+                    response["answers"].pop("refund")
+                return response
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                decision_benchmark.run_decision_suite(config, results, transport=transport)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            smoke = summary["phases"]["smoke"]["by_question_type"]
+            self.assertEqual((smoke["noul"]["planned"], smoke["noul"]["decisions"], smoke["noul"]["unscored"]),
+                             (3, 2, 1))
+            self.assertEqual((smoke["choice"]["planned"], smoke["choice"]["decisions"]), (3, 2))
 
 
 if __name__ == "__main__":

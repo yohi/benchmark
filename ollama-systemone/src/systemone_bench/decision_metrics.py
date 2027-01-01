@@ -100,10 +100,19 @@ NATIVE_CONFIDENCE = "NATIVE_CONFIDENCE"
 DERIVED_DECISION_PROBABILITY = "DERIVED_DECISION_PROBABILITY"
 NOUL_BOUNDARY = 0.5
 EVALUATION_CONTRACT_VERSION = "decision-typed-v2"
+PROVENANCE_BY_TYPE = {
+    "choice": NATIVE_CONFIDENCE,
+    "score": NATIVE_CONFIDENCE,
+    "noul": DERIVED_DECISION_PROBABILITY,
+}
 
 
-def validate_noul_probability(value: Any) -> float:
-    """Official noul output: the probability that the answer is true."""
+def validate_noul_probability(value: Any) -> Any:
+    """Official noul output: the probability that the answer is true.
+
+    Returns the numeric value unchanged so that the boundary decision stays exact
+    (Decimal from the HTTP JSON parser is not rounded through float).
+    """
     if value is None or isinstance(value, bool) or not isinstance(value, _NUMERIC_TYPES):
         raise ValueError("noul probability must be a finite number between 0 and 1")
     if isinstance(value, Decimal):
@@ -112,20 +121,22 @@ def validate_noul_probability(value: Any) -> float:
         finite = math.isfinite(value)
     else:
         finite = True
-    if not finite or not 0.0 <= value <= 1.0:
+    if not finite or not 0 <= value <= 1:
         raise ValueError("noul probability must be a finite number between 0 and 1")
-    return float(value)
+    return value
 
 
-def noul_decision(probability: float) -> tuple[bool, float]:
+def noul_decision(probability: Any) -> tuple[bool, Any]:
     """Return the selected answer and its derived probability.
 
-    The boundary is the existing noul rule (value >= 0.5), so p == 0.5 selects True.
+    The comparison is exact for Decimal and float alike (Python compares a Decimal
+    with a float without rounding), so p just below 0.5 selects False. p == 0.5
+    selects True, matching the existing noul rule (value >= 0.5).
     The selected-answer probability is p for True and 1 - p for False; it is a
     derivation, not a confidence returned by the model.
     """
     prediction = probability >= NOUL_BOUNDARY
-    selected = probability if prediction else 1.0 - probability
+    selected = probability if prediction else 1 - probability
     return prediction, selected
 
 
@@ -136,8 +147,9 @@ def _eligibility_value(row: dict[str, Any]) -> float | None:
 
 
 def _threshold_table(
-    rows: list[dict[str, Any]], thresholds: list[float], denominator: int
+    rows: list[dict[str, Any]], thresholds: list[float], planned: int
 ) -> dict[str, Any]:
+    """Coverage = accepted / planned. Unscored planned decisions stay in the denominator."""
     table: dict[str, Any] = {}
     for threshold in thresholds:
         eligible = [
@@ -146,7 +158,7 @@ def _threshold_table(
             if (value := _eligibility_value(row)) is not None and value >= threshold
         ]
         accepted_errors = sum(not bool(row["correct"]) for row in eligible)
-        coverage = len(eligible) / denominator if denominator else None
+        coverage = len(eligible) / planned if planned else None
         table[str(threshold)] = {
             "accepted": len(eligible),
             "accepted_errors": accepted_errors,
@@ -162,25 +174,48 @@ def _threshold_table(
 
 
 def summarize_typed(
-    details: list[dict[str, Any]], thresholds: list[float]
+    details: list[dict[str, Any]],
+    thresholds: list[float],
+    planned_by_type: dict[str, int],
 ) -> dict[str, Any]:
-    """Aggregate by confidence provenance and by question type without merging sources."""
+    """Aggregate by question type and by provenance, never merging the two sources.
+
+    planned_by_type comes from the fixed dataset. Each group reports planned,
+    decisions (scored), and unscored (planned - scored) counts. Coverage uses the
+    planned count as denominator; unscored decisions never count as errors.
+    """
     labeled = [row for row in details if row.get("correct") is not None]
+    types = sorted(set(planned_by_type) | {str(row.get("type")) for row in details})
+    by_type: dict[str, Any] = {}
+    for qtype in types:
+        planned = int(planned_by_type.get(qtype, 0))
+        group = [row for row in labeled if str(row.get("type")) == qtype]
+        if len(group) > planned:
+            raise ValueError("scored decisions cannot exceed planned decisions")
+        by_type[qtype] = {
+            "planned": planned,
+            "decisions": len(group),
+            "unscored": planned - len(group),
+            "accuracy": (
+                round(sum(bool(row["correct"]) for row in group) / len(group), 6)
+                if group
+                else None
+            ),
+            "provenance": PROVENANCE_BY_TYPE.get(qtype, "UNKNOWN"),
+            "thresholds": _threshold_table(group, thresholds, planned),
+        }
     by_provenance: dict[str, Any] = {}
     for provenance in (NATIVE_CONFIDENCE, DERIVED_DECISION_PROBABILITY):
+        member_types = [t for t in types if PROVENANCE_BY_TYPE.get(t) == provenance]
+        planned = sum(int(planned_by_type.get(t, 0)) for t in member_types)
         group = [row for row in labeled if row.get("confidence_provenance") == provenance]
+        if len(group) > planned:
+            raise ValueError("scored decisions cannot exceed planned decisions")
         by_provenance[provenance] = {
+            "planned": planned,
             "decisions": len(group),
-            "thresholds": _threshold_table(group, thresholds, len(group)),
-        }
-    by_type: dict[str, Any] = {}
-    for qtype in sorted({str(row.get("type")) for row in labeled}):
-        group = [row for row in labeled if str(row.get("type")) == qtype]
-        by_type[qtype] = {
-            "decisions": len(group),
-            "accuracy": round(sum(bool(row["correct"]) for row in group) / len(group), 6),
-            "provenance": sorted({str(row.get("confidence_provenance")) for row in group}),
-            "thresholds": _threshold_table(group, thresholds, len(group)),
+            "unscored": planned - len(group),
+            "thresholds": _threshold_table(group, thresholds, planned),
         }
     return {"thresholds_by_provenance": by_provenance, "by_question_type": by_type}
 
