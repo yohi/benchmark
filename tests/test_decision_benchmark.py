@@ -255,6 +255,50 @@ class DecisionContractTests(unittest.TestCase):
                     server.server_close()
                     thread.join(timeout=1)
 
+    def test_health_poll_timeout_retries_while_load_deadline_remains(self):
+        polls = 0
+        body = b"healthy"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                nonlocal polls
+                polls += 1
+                if polls == 1:
+                    time.sleep(0.15)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        process = type("RunningProcess", (), {"poll": lambda self: None})()
+        try:
+            with patch(
+                "decision_benchmark._resource_state",
+                return_value={
+                    "mem_available_bytes": 32 * 1024**3,
+                    "swap_used_bytes": 0,
+                },
+            ):
+                decision_benchmark._wait_health(
+                    f"http://127.0.0.1:{server.server_port}/v1/systemone",
+                    process,
+                    deadline=time.monotonic() + 1,
+                )
+            self.assertEqual(polls, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+
     def test_cli_rejects_results_paths_outside_root_and_symlink_escapes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory) / "repo" / "results"

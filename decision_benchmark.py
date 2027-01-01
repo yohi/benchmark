@@ -777,12 +777,13 @@ def _wait_health(url: str, process: subprocess.Popen[bytes], deadline: float) ->
             if 300 <= response.status < 400:
                 raise PermissionError("health endpoint redirected")
         except (TimeoutError, socket.timeout) as exc:
-            raise TimeoutError("health check timed out") from exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError("health check timed out") from exc
         except PermissionError:
             raise
-        except (OSError, http.client.HTTPException):
-            if time.monotonic() >= request_deadline:
-                raise TimeoutError("health check timed out")
+        except (OSError, http.client.HTTPException) as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("health check timed out") from exc
         finally:
             deadline_timer.cancel()
             try:
