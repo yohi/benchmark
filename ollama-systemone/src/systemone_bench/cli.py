@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import platform
 import shlex
 import statistics
@@ -14,17 +13,12 @@ from pathlib import Path
 
 import httpx
 import psutil
-
-
-def percentile(values: list[float], p: float) -> float:
-    if not values:
-        return math.nan
-    xs = sorted(values)
-    k = (len(xs) - 1) * p
-    lo, hi = math.floor(k), math.ceil(k)
-    if lo == hi:
-        return xs[lo]
-    return xs[lo] * (hi - k) + xs[hi] * (k - lo)
+from systemone_bench.decision_metrics import (
+    answer_confidence,
+    answer_value,
+    correct,
+    percentile,
+)
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -39,39 +33,6 @@ def load_jsonl(path: Path) -> list[dict]:
     if not rows:
         raise ValueError(f"dataset is empty: {path}")
     return rows
-
-
-def answer_value(answer: dict, qtype: str):
-    if qtype == "choice":
-        return answer.get("choice")
-    if qtype == "noul":
-        v = answer.get("noul")
-        if isinstance(v, bool):
-            return v
-        if isinstance(v, (int, float)):
-            return v >= 0.5
-        return v
-    if qtype == "score":
-        return answer.get("score")
-    return None
-
-
-def answer_confidence(answer: dict, qtype: str) -> float | None:
-    c = answer.get("confidence")
-    if isinstance(c, (int, float)):
-        return float(c)
-    if qtype == "noul" and isinstance(answer.get("noul"), (int, float)):
-        p = float(answer["noul"])
-        return max(p, 1.0 - p)
-    return None
-
-
-def correct(pred, expected, qtype: str) -> bool | None:
-    if expected is None:
-        return None
-    if qtype == "score" and isinstance(expected, (int, float)) and isinstance(pred, (int, float)):
-        return round(float(pred)) == round(float(expected))
-    return pred == expected
 
 
 def main() -> None:

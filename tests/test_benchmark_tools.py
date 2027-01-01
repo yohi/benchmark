@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
+import benchmark_tools
 from benchmark_tools import (
     _DeadlineHTTPConnection,
     OllamaClient,
@@ -94,6 +95,137 @@ class ToolEvaluationTests(unittest.TestCase):
 
 
 class RunAndCompareTests(unittest.TestCase):
+    def test_non_regular_run_artifact_preserves_validation_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            run_dir = root / "run-1"
+            run_dir.mkdir(parents=True)
+            (run_dir / "summary.json").mkdir()
+
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root),
+                self.assertRaisesRegex(ValueError, "run artifact is not a regular file"),
+            ):
+                benchmark_tools._validated_run_artifact(run_dir, "summary.json")
+
+    def test_latest_run_symlink_is_rejected_before_loading_external_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            outside = Path(directory) / "outside-run"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "summary.json").write_text("{}", encoding="utf-8")
+            (outside / "details.jsonl").write_text("", encoding="utf-8")
+            (root / "latest").symlink_to(outside, target_is_directory=True)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(main(["compare", "--results", str(root)]), 2)
+
+    def test_report_symlink_is_rejected_before_writing_outside_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            run_dir = root / "run-1"
+            outside = Path(directory) / "outside-report.md"
+            run_dir.mkdir(parents=True)
+            (run_dir / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run-1",
+                        "suite_id": "lfm3-structured-tools-v1",
+                        "execution_status": "SUCCESS",
+                        "evaluation_status": "PASS",
+                        "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                        "metrics": {
+                            "p50_ms": 1,
+                            "p95_ms": 1,
+                            "input_tokens_per_second": None,
+                            "output_tokens_per_second": None,
+                            "prompt_processing_seconds": None,
+                            "model_load_seconds": None,
+                            "cpu": "UNKNOWN",
+                        },
+                        "identity": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (run_dir / "details.jsonl").write_text("", encoding="utf-8")
+            outside.write_text("preserve this report\n", encoding="utf-8")
+            (run_dir / "report.md").symlink_to(outside)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(main(["report", "--results", str(root)]), 2)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "preserve this report\n")
+
+    def test_summary_and_details_symlinks_are_rejected_before_loading(self):
+        for linked_name in ("summary.json", "details.jsonl"):
+            with self.subTest(linked_name=linked_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "results"
+                run_dir = root / "run-1"
+                run_dir.mkdir(parents=True)
+                outside = Path(directory) / f"outside-{linked_name}"
+                outside.write_text("{}\n", encoding="utf-8")
+                for name in ("summary.json", "details.jsonl"):
+                    artifact = run_dir / name
+                    if name == linked_name:
+                        artifact.symlink_to(outside)
+                    elif name == "summary.json":
+                        artifact.write_text("{}", encoding="utf-8")
+                    else:
+                        artifact.write_text("", encoding="utf-8")
+                with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                    self.assertEqual(main(["compare", "--results", str(root)]), 2)
+
+    def test_baseline_run_symlink_is_rejected_before_loading_external_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            latest = root / "latest"
+            outside = Path(directory) / "outside-baseline"
+            latest.mkdir(parents=True)
+            outside.mkdir()
+            (latest / "summary.json").write_text("{}", encoding="utf-8")
+            (latest / "details.jsonl").write_text("", encoding="utf-8")
+            (outside / "summary.json").write_text("{}", encoding="utf-8")
+            (outside / "details.jsonl").write_text("", encoding="utf-8")
+            (root / "baseline").symlink_to(outside, target_is_directory=True)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(
+                    main(["compare", "--results", str(root), "--baseline", "baseline"]),
+                    2,
+                )
+
+    def test_missing_baseline_directory_reaches_no_baseline_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            summary = {
+                "run_id": "latest",
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "metrics": {
+                    "p50_ms": 10,
+                    "p95_ms": 20,
+                    "input_tokens_per_second": None,
+                    "output_tokens_per_second": None,
+                    "prompt_processing_seconds": None,
+                    "model_load_seconds": None,
+                    "cpu": "fixture",
+                },
+                "identity": {},
+            }
+            benchmark_tools.save_run(root, "latest", summary, [])
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root),
+                patch("builtins.print") as printed,
+            ):
+                code = main(
+                    ["compare", "--results", str(root), "--baseline", "missing-baseline"]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                json.loads(printed.call_args.args[0])["status"],
+                "NO_BASELINE",
+            )
+
     def test_cli_rejects_arbitrary_manifest_path(self):
         with self.assertRaises(SystemExit) as raised:
             main(["benchmark-tools", "--manifest", "/etc/passwd"])
@@ -691,6 +823,7 @@ class RunAndCompareTests(unittest.TestCase):
                 "dataset_hash": "dataset",
                 "policy_hash": "policy",
                 "runtime": "ollama",
+                "runtime_version": "0.5.7",
                 "backend": "CPU",
                 "conditions": {"threads": 16},
                 "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
@@ -717,6 +850,7 @@ class RunAndCompareTests(unittest.TestCase):
                 "dataset_hash": "dataset",
                 "policy_hash": "policy",
                 "runtime": "ollama",
+                "runtime_version": "0.5.7",
                 "backend": "CPU",
                 "conditions": {"threads": 16},
                 "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
@@ -736,6 +870,7 @@ class RunAndCompareTests(unittest.TestCase):
             "dataset_hash": "d",
             "policy_hash": "p",
             "runtime": "ollama",
+            "runtime_version": "0.5.7",
             "backend": "CPU",
             "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
             "conditions": {"threads": 16},
@@ -767,11 +902,82 @@ class RunAndCompareTests(unittest.TestCase):
                 self.assertEqual(result["status"], "REFERENCE_ONLY")
                 self.assertFalse(result["performance_regression_judged"])
 
+    def test_compare_refuses_unknown_non_decision_runtime_version(self):
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {
+                "id": "lfm3",
+                "tag": "lfm3",
+                "digest": "sha256:" + "a" * 64,
+            },
+        }
+
+        def run(run_id, runtime_version):
+            return {
+                "run_id": run_id,
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "comparison_identity": {
+                    **identity,
+                    "runtime_version": runtime_version,
+                },
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        for runtime_version in (None, "UNKNOWN"):
+            with self.subTest(runtime_version=runtime_version):
+                result = compare_runs(
+                    run("latest", runtime_version),
+                    run("baseline", runtime_version),
+                )
+                self.assertEqual(result["status"], "REFERENCE_ONLY")
+                self.assertFalse(result["performance_regression_judged"])
+
+    def test_compare_uses_ollama_version_fallback_for_non_decision_runs(self):
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {
+                "id": "lfm3",
+                "tag": "lfm3",
+                "digest": "sha256:" + "a" * 64,
+            },
+        }
+
+        def run(run_id):
+            return {
+                "run_id": run_id,
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "identity": {"ollama_version": "0.5.7"},
+                "comparison_identity": {**identity, "runtime_version": None},
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        self.assertEqual(
+            compare_runs(run("latest"), run("baseline"))["status"],
+            "COMPARABLE",
+        )
+
     def test_comparable_runs_allow_offline_performance_comparison(self):
         identity = {
             "dataset_hash": "d",
             "policy_hash": "p",
             "runtime": "ollama",
+            "runtime_version": "0.5.7",
             "backend": "CPU",
             "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
             "conditions": {"threads": 16},

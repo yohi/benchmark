@@ -1,4 +1,4 @@
-.PHONY: benchmark benchmark-tools report compare test
+.PHONY: benchmark benchmark-tools benchmark-decision report compare test
 TMPDIR ?= /dev/shm
 RESULTS ?= results
 
@@ -7,6 +7,9 @@ benchmark:
 
 benchmark-tools:
 	python3 benchmark_tools.py benchmark-tools --results "$(RESULTS)"
+
+benchmark-decision:
+	python3 benchmark_tools.py benchmark-decision --results "$(RESULTS)"
 
 report:
 	python3 benchmark_tools.py report --results "$(RESULTS)"

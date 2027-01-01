@@ -5,7 +5,6 @@ import json
 import os
 import platform
 import re
-import statistics
 import sys
 import time
 from dataclasses import dataclass, field
@@ -15,12 +14,16 @@ from typing import Any
 import httpx
 import psutil
 
-from systemone_bench.cli import (
+from systemone_bench.decision_metrics import (
     answer_confidence,
     answer_value,
     correct,
-    load_jsonl,
+    parse_thresholds,
     percentile,
+    summarize_provider,
+)
+from systemone_bench.cli import (
+    load_jsonl,
 )
 
 
@@ -198,21 +201,6 @@ def build_payload(
     return payload
 
 
-def parse_thresholds(spec: str) -> list[float]:
-    result: list[float] = []
-    for raw in spec.split(","):
-        value = raw.strip()
-        if not value:
-            continue
-        threshold = float(value)
-        if not 0.0 <= threshold <= 1.0:
-            raise ValueError("thresholds must be between 0 and 1")
-        result.append(threshold)
-    if not result:
-        raise ValueError("at least one threshold is required")
-    return result
-
-
 def wait_for_provider(
     client: httpx.Client,
     provider: Provider,
@@ -255,139 +243,6 @@ def synthetic_warmup_payload(provider: Provider) -> dict[str, Any]:
             }
         },
     )
-
-
-def summarize_provider(
-    details: list[dict[str, Any]],
-    provider_name: str,
-    thresholds: list[float],
-) -> dict[str, Any]:
-    rows = [row for row in details if row["model"] == provider_name]
-
-    request_latency: dict[tuple[str, int], float] = {}
-    request_usage: dict[tuple[str, int], dict[str, Any]] = {}
-    for row in rows:
-        request_key = (row["case_id"], row["pass"])
-        request_latency[request_key] = row["latency_ms"]
-        usage = row.get("usage")
-        if isinstance(usage, dict):
-            request_usage[request_key] = usage
-    latencies = list(request_latency.values())
-
-    usage_totals: dict[str, float | int] = {}
-    for usage in request_usage.values():
-        for key, value in usage.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                continue
-            usage_totals[key] = usage_totals.get(key, 0) + value
-
-    labeled = [row for row in rows if row["correct"] is not None]
-    confidences = [
-        float(row["confidence"])
-        for row in labeled
-        if isinstance(row.get("confidence"), (int, float))
-    ]
-
-    summary: dict[str, Any] = {
-        "requests": len(latencies),
-        "decisions": len(rows),
-        "latency_ms": {
-            key: round(value, 3)
-            for key, value in {
-                "mean": statistics.mean(latencies),
-                "p50": percentile(latencies, 0.50),
-                "p90": percentile(latencies, 0.90),
-                "p95": percentile(latencies, 0.95),
-                "p99": percentile(latencies, 0.99),
-            }.items()
-        },
-        "requests_per_second": round(
-            1000.0 / statistics.mean(latencies),
-            3,
-        ),
-        "accuracy": (
-            round(
-                sum(bool(row["correct"]) for row in labeled) / len(labeled),
-                6,
-            )
-            if labeled
-            else None
-        ),
-        "mean_confidence": (
-            round(statistics.mean(confidences), 6)
-            if confidences
-            else None
-        ),
-        "thresholds": {},
-        "by_expected": {},
-        "confusion_matrix": {},
-        "usage": {
-            "requests_with_usage": len(request_usage),
-            "totals": usage_totals,
-        },
-    }
-
-    for threshold in thresholds:
-        eligible = [
-            row
-            for row in labeled
-            if isinstance(row.get("confidence"), (int, float))
-            and float(row["confidence"]) >= threshold
-        ]
-        summary["thresholds"][str(threshold)] = {
-            "coverage": (
-                round(len(eligible) / len(labeled), 6)
-                if labeled
-                else None
-            ),
-            "accuracy": (
-                round(
-                    sum(bool(row["correct"]) for row in eligible)
-                    / len(eligible),
-                    6,
-                )
-                if eligible
-                else None
-            ),
-            "escalation_rate": (
-                round(1.0 - len(eligible) / len(labeled), 6)
-                if labeled
-                else None
-            ),
-            "n": len(eligible),
-        }
-
-    expected_values = sorted(
-        {str(row["expected"]) for row in labeled if row["expected"] is not None}
-    )
-    for expected in expected_values:
-        subset = [
-            row for row in labeled if str(row["expected"]) == expected
-        ]
-        subset_confidences = [
-            float(row["confidence"])
-            for row in subset
-            if isinstance(row.get("confidence"), (int, float))
-        ]
-        summary["by_expected"][expected] = {
-            "decisions": len(subset),
-            "accuracy": round(
-                sum(bool(row["correct"]) for row in subset) / len(subset),
-                6,
-            ),
-            "mean_confidence": (
-                round(statistics.mean(subset_confidences), 6)
-                if subset_confidences
-                else None
-            ),
-        }
-        predicted: dict[str, int] = {}
-        for row in subset:
-            key = str(row["prediction"])
-            predicted[key] = predicted.get(key, 0) + 1
-        summary["confusion_matrix"][expected] = dict(sorted(predicted.items()))
-
-    return summary
 
 
 def main() -> None:
