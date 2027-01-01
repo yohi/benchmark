@@ -1,28 +1,36 @@
 # Benchmark Runner
 
-The root runner registers the fixed LFM3 Tools Suite and a System One Decision
-Suite. Retrieval and Coding remain unimplemented and are not marked as run or
-passed. The Decision Suite reuses the existing System One scoring rules while
-keeping its smoke/golden gates separate from the Tools Suite's six cases.
+The root runner registers the fixed LFM3 Tools Suite, a System One Decision
+Suite, and an Issue #31 Retrieval Suite. The Retrieval Suite keeps reranking and
+embedding independent; absent approvals or a complete common corpus are recorded
+as blocked rather than as model measurements. Coding remains unimplemented.
 
 ## Commands
 
 ```bash
 make benchmark-tools
 make benchmark-decision
+make benchmark-retrieval
 make benchmark
 make report
 make compare BASELINE=<run-id>
 ```
 
 `make benchmark-decision` evaluates the d1-2B and Clef-2 registry entries
-sequentially. `make benchmark` runs Tools, then Decision even if one suite is
-blocked. A measured model failure is saved and exits 0; blocked, unsupported,
+sequentially. `make benchmark-retrieval` runs Reranking and Embedding as
+independent units. `make benchmark` runs Tools, Decision, then Retrieval even if
+an earlier suite is blocked. A measured model failure is saved and exits 0; blocked, unsupported,
 or incomplete execution exits nonzero. `make report` rebuilds the latest run's
 Markdown from saved JSON/JSONL without inference or external connections.
 `make compare` is also offline; without `BASELINE`, it prints `NO_BASELINE`.
 Different suite, dataset, policy, model identity, runtime, backend, host, or run
 conditions are reported as reference-only rather than called a regression.
+Retrieval runs are comparable only when both complete runs record runtime
+measurement provenance, fixed data and policy hashes, stable host and runtime
+identity, complete per-model identities, and matching conditions. Missing or
+unknown identity fields, fixture measurements, and mixed provenance remain
+reference-only. `make report` rebuilds the retrieval measurement-source label
+from the saved summary.
 
 ## Configuration and safety
 
@@ -37,6 +45,19 @@ The runner never downloads a model, changes/restarts Ollama, follows redirects,
 uses proxies, or connects outside `127.0.0.1:11434`. Tool calls can invoke only
 the two in-process fixed mocks (`get_ticket`, `add`); no shell, file, network,
 or MCP operation is exposed.
+
+## Retrieval Suite
+
+`benchmark-retrieval.json` is the fixed registry and policy source. Its six
+model identities are unapproved and unpinned by default. The runner verifies the
+fixed 30-case and capture hashes and never acquires model files or corpus data.
+Reranking can be blocked independently when the owner-designated fixed Nexus
+checkout is unavailable; Embedding is blocked until a complete, owner-approved
+common-corpus manifest exists. A blocked run is saved in the common
+`results/<run-id>/` format and does not count as an inference measurement.
+
+This MVP does not mark a model adopted. Issue #29 P3-C, live Nexus/index access,
+and corpus construction are out of scope.
 
 ## Decision Suite
 
