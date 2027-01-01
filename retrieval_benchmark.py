@@ -1152,8 +1152,12 @@ def load_fixed_workload(repo: Path, config: dict[str, Any]) -> tuple[list[dict[s
     workload: list[dict[str, Any]] = []
     for case, query in zip(cases, capture["queries"], strict=True):
         source_lines = read_source(case["path"]).splitlines()
+        # The fixed cases own the query text: real captures do not repeat it.
+        text = case.get("query")
         if (
-            not isinstance(query.get("query"), str)
+            not isinstance(text, str)
+            or not text.strip()
+            or ("query" in query and query["query"] != text)
             or not isinstance(query.get("candidates"), list)
             or len(query["candidates"]) > 20
             or not 1 <= case["line"] <= len(source_lines)
@@ -1166,7 +1170,7 @@ def load_fixed_workload(repo: Path, config: dict[str, Any]) -> tuple[list[dict[s
             read_source,
             regenerate_imports,
         )
-        workload.append({"case": case, "query": query["query"], "candidates": candidates})
+        workload.append({"case": case, "query": text, "candidates": candidates})
     return cases, workload
 
 
