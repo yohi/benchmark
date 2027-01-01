@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -236,12 +237,12 @@ class RunAndCompareTests(unittest.TestCase):
                 return next(self.chunks)
 
             def getheader(self, name, default=None):
-                return default
+                return "11" if name == "Content-Length" else default
 
         class Connection:
-            def __init__(self, host, port, timeout):
+            def __init__(self, host, port, deadline):
                 self.sock = Socket()
-                timeouts.append(timeout)
+                timeouts.append(deadline - 10.0)
                 self.response = Response([b'{"ok":true}', b""])
 
             def request(self, method, path, body=None, headers=None):
@@ -253,12 +254,15 @@ class RunAndCompareTests(unittest.TestCase):
             def close(self):
                 pass
 
+            def abort(self):
+                pass
+
         client = OllamaClient("http://127.0.0.1:11434", 5)
         with (
-            patch("http.client.HTTPConnection", Connection),
+            patch("benchmark_tools._DeadlineHTTPConnection", Connection),
             patch(
                 "benchmark_tools.time.monotonic",
-                side_effect=[10.0, 10.1, 10.2, 10.3, 10.35, 10.4, 10.45, 10.46],
+                side_effect=[10.0, 10.1, 10.2, 10.3, 10.35, 10.4, 10.45, 10.46, 10.47],
             ),
         ):
             result = client.request("/api/version", deadline=10.5)
@@ -267,7 +271,7 @@ class RunAndCompareTests(unittest.TestCase):
         self.assertTrue(all(0 < timeout <= 0.5 for timeout in timeouts))
 
         with (
-            patch("http.client.HTTPConnection", Connection),
+            patch("benchmark_tools._DeadlineHTTPConnection", Connection),
             patch(
                 "benchmark_tools.time.monotonic",
                 side_effect=[10.0, 10.1, 10.2, 10.6],
@@ -277,12 +281,12 @@ class RunAndCompareTests(unittest.TestCase):
             client.request("/api/version", deadline=10.5)
 
         class OversizedConnection(Connection):
-            def __init__(self, host, port, timeout):
+            def __init__(self, host, port, deadline):
                 self.sock = Socket()
                 self.response = Response([b'{"too":"large"}'])
 
         with (
-            patch("http.client.HTTPConnection", OversizedConnection),
+            patch("benchmark_tools._DeadlineHTTPConnection", OversizedConnection),
             patch("benchmark_tools.MAX_RESPONSE_BYTES", 8),
             self.assertRaisesRegex(RuntimeError, "response exceeds"),
         ):
@@ -304,6 +308,119 @@ class RunAndCompareTests(unittest.TestCase):
             with self.assertRaisesRegex(TimeoutError, "deadline"):
                 _ollama_case(client, manifest, case)
         self.assertEqual(client.deadline, 180.0)
+
+    def test_request_deadline_bounds_each_blocking_http_phase(self):
+        for blocked_phase in ("connect", "send", "headers", "body"):
+            with self.subTest(blocked_phase=blocked_phase):
+                connections = []
+
+                class Socket:
+                    def __init__(self):
+                        self.timeout = None
+
+                    def settimeout(self, timeout):
+                        self.timeout = timeout
+
+                    def shutdown(self, how):
+                        pass
+
+                    def close(self):
+                        pass
+
+                class Response:
+                    status = 200
+                    length = None
+
+                    def getheader(self, name, default=None):
+                        return default
+
+                    def read1(self, size):
+                        if blocked_phase == "body":
+                            raise socket.timeout("body delayed")
+                        if getattr(self, "read", False):
+                            return b""
+                        self.read = True
+                        return b'{"ok":true}'
+
+                class Connection:
+                    def __init__(self, host, port, deadline):
+                        self.sock = Socket()
+                        self.sock.settimeout(deadline - 10.0)
+                        self.response = Response()
+                        self.closed = False
+                        connections.append(self)
+
+                    def connect(self):
+                        if blocked_phase == "connect":
+                            raise socket.timeout("connect delayed")
+
+                    def request(self, method, path, body=None, headers=None):
+                        self.connect()
+                        if blocked_phase == "send":
+                            raise socket.timeout("send delayed")
+
+                    def getresponse(self):
+                        if blocked_phase == "headers":
+                            raise socket.timeout("headers delayed")
+                        return self.response
+
+                    def close(self):
+                        self.closed = True
+
+                    def abort(self):
+                        pass
+
+                with (
+                    patch("benchmark_tools._DeadlineHTTPConnection", Connection),
+                    patch("benchmark_tools.time.monotonic", return_value=10.0),
+                    self.assertRaises(TimeoutError),
+                ):
+                    OllamaClient("http://127.0.0.1:11434", 5).request(
+                        "/api/version", deadline=10.5
+                    )
+                self.assertEqual(len(connections), 1)
+                self.assertTrue(connections[0].closed)
+
+    def test_request_rejects_incomplete_content_length_before_json(self):
+        class Socket:
+            def settimeout(self, timeout):
+                pass
+
+        class Response:
+            status = 200
+            length = 9
+
+            def __init__(self):
+                self.chunks = iter([b'{"ok":true}', b""])
+
+            def getheader(self, name, default=None):
+                return "20" if name == "Content-Length" else default
+
+            def read1(self, size):
+                return next(self.chunks)
+
+        class Connection:
+            def __init__(self, host, port, deadline):
+                self.sock = Socket()
+                self.response = Response()
+
+            def request(self, method, path, body=None, headers=None):
+                pass
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                pass
+
+            def abort(self):
+                pass
+
+        with (
+            patch("benchmark_tools._DeadlineHTTPConnection", Connection),
+            self.assertRaisesRegex(RuntimeError, "incomplete"),
+        ):
+            OllamaClient("http://127.0.0.1:11434", 5).request("/api/version")
 
     def test_blocked_run_is_saved_as_not_run_and_report_can_be_rebuilt(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:

@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -228,6 +229,38 @@ def mock_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"unknown tool: {name}")
 
 
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, deadline: float):
+        self.deadline = deadline
+        super().__init__(host, port, timeout=self._remaining())
+
+    def _remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Ollama request deadline exceeded")
+        return remaining
+
+    def connect(self) -> None:
+        self.timeout = self._remaining()
+        super().connect()
+        self._set_socket_timeout()
+
+    def send(self, data: Any) -> None:
+        self._set_socket_timeout()
+        super().send(data)
+
+    def _set_socket_timeout(self) -> None:
+        if self.sock is not None:
+            self.sock.settimeout(self._remaining())
+
+    def abort(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 class OllamaClient:
     def __init__(self, endpoint: str, timeout: float):
         parsed = urllib.parse.urlparse(endpoint)
@@ -254,7 +287,14 @@ class OllamaClient:
         remaining = request_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Ollama request deadline exceeded")
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=remaining)
+        connection = _DeadlineHTTPConnection(
+            self.host, self.port, deadline=request_deadline
+        )
+        deadline_timer = threading.Timer(
+            max(0.0, request_deadline - time.monotonic()), connection.abort
+        )
+        deadline_timer.daemon = True
+        deadline_timer.start()
         try:
             connection.request(
                 "GET" if data is None else "POST",
@@ -273,8 +313,16 @@ class OllamaClient:
             if response.status < 200 or response.status >= 300:
                 raise RuntimeError(f"Ollama returned HTTP status {response.status}")
             content_length = response.getheader("Content-Length")
-            if content_length is not None and int(content_length) > MAX_RESPONSE_BYTES:
-                raise RuntimeError("Ollama response exceeds the size limit")
+            expected_size = None
+            if content_length is not None:
+                try:
+                    expected_size = int(content_length)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError("Ollama returned an invalid Content-Length") from exc
+                if expected_size < 0:
+                    raise RuntimeError("Ollama returned an invalid Content-Length")
+                if expected_size > MAX_RESPONSE_BYTES:
+                    raise RuntimeError("Ollama response exceeds the size limit")
             chunks = []
             response_size = 0
             while True:
@@ -292,12 +340,19 @@ class OllamaClient:
                 if response_size > MAX_RESPONSE_BYTES:
                     raise RuntimeError("Ollama response exceeds the size limit")
                 chunks.append(chunk)
+            if expected_size is not None and response_size != expected_size:
+                raise RuntimeError("Ollama response is incomplete")
             body = parse_strict_json(b"".join(chunks).decode("utf-8"))
         except (TimeoutError, socket.timeout) as exc:
             raise TimeoutError("Ollama request deadline exceeded") from exc
-        except (OSError, http.client.HTTPException, ValueError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            if time.monotonic() >= request_deadline:
+                raise TimeoutError("Ollama request deadline exceeded") from exc
+            raise RuntimeError(f"Ollama request failed: {exc}") from exc
+        except ValueError as exc:
             raise RuntimeError(f"Ollama request failed: {exc}") from exc
         finally:
+            deadline_timer.cancel()
             connection.close()
         if not isinstance(body, dict):
             raise RuntimeError("Ollama returned a non-object response")
