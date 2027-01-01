@@ -917,6 +917,52 @@ class RunAndCompareTests(unittest.TestCase):
         self.assertEqual(client.calls, 2)
         self.assertEqual(client.tool_results_added, 1)
 
+    def test_unexpected_tool_call_is_classified_as_unnecessary(self):
+        manifest = load_manifest()
+        case = next(item for item in manifest["cases"] if item["id"] == "T03")
+
+        class UnexpectedToolClient:
+            def chat(self, payload, timeout=None, *, deadline=None):
+                return {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "function": {
+                                "name": "add",
+                                "arguments": {"a": 1, "b": 2},
+                            }
+                        }],
+                    }
+                }
+
+        with self.assertRaisesRegex(ValueError, "UNNECESSARY_TOOL_CALL"):
+            _ollama_case(UnexpectedToolClient(), manifest, case)
+
+    def test_deadline_abort_uses_one_socket_reference_during_cleanup_race(self):
+        class ShutdownSocket:
+            def __init__(self):
+                self.shutdown_calls = []
+
+            def shutdown(self, how):
+                self.shutdown_calls.append(how)
+
+        class RacingConnection(_DeadlineHTTPConnection):
+            def __init__(self):
+                self.stored_socket = ShutdownSocket()
+
+            @property
+            def _deadline_socket(self):
+                current = self.stored_socket
+                self.stored_socket = None
+                return current
+
+        connection = RacingConnection()
+        deadline_socket = connection.stored_socket
+
+        connection.abort()
+
+        self.assertEqual(deadline_socket.shutdown_calls, [socket.SHUT_RDWR])
+
 
 if __name__ == "__main__":
     unittest.main()

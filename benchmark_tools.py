@@ -256,9 +256,10 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
             self.sock.settimeout(self._remaining())
 
     def abort(self) -> None:
-        if self._deadline_socket is not None:
+        deadline_socket = self._deadline_socket
+        if deadline_socket is not None:
             try:
-                self._deadline_socket.shutdown(socket.SHUT_RDWR)
+                deadline_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
@@ -501,11 +502,17 @@ def _ollama_case(
             arguments = fn.get("arguments") if isinstance(fn, dict) else None
             if name not in ALLOWED_TOOLS or not isinstance(arguments, dict):
                 raise ValueError("UNKNOWN_TOOL")
-            if name != case.get("tool") or not _same_json_value(arguments, case.get("arguments")):
-                raise ValueError("TOOL_SCHEMA_VIOLATION")
             parsed_calls.append({"name": name, "arguments": arguments})
-        if case.get("tool") is None or len(parsed_calls) != 1:
-            raise ValueError("UNNECESSARY_TOOL_CALL" if case.get("tool") is None else "TOOL_CALL_COUNT")
+        if case.get("tool") is None:
+            raise ValueError("UNNECESSARY_TOOL_CALL")
+        if any(
+            call["name"] != case.get("tool")
+            or not _same_json_value(call["arguments"], case.get("arguments"))
+            for call in parsed_calls
+        ):
+            raise ValueError("TOOL_SCHEMA_VIOLATION")
+        if len(parsed_calls) != 1:
+            raise ValueError("TOOL_CALL_COUNT")
         if tool_calls:
             raise ValueError("TOOL_CALL_COUNT")
         tool_calls.extend(parsed_calls)
