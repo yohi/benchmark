@@ -82,6 +82,10 @@ use is not evicted), `MemAvailable` is under 8 GiB or would drop below it after
 loading, the model is cloud-backed, or the digest differs. Only the model loaded
 by the run is unloaded. MemAvailable breach, two consecutive swap growths, an OOM
 kill, or another model appearing aborts the request and stops the whole suite.
+The model list is read about every 5 s during a request and once after it, also
+when the request failed; a list that is missing, malformed, or unreadable stops
+the suite too (at preflight it blocks that model). A model loaded only between
+two reads is not detected.
 Requests send `num_gpu: 0`; the backend is `CPU` only when `/api/ps` reports
 `size_vram: 0`, otherwise `UNKNOWN`.
 
@@ -118,6 +122,8 @@ generated code, so `coding_source_gate.py` admits only a small allowlisted Pytho
 subset that cannot reach the harness. Anything else is not executed and is
 reported as `BLOCKED / UNVERIFIABLE_SOURCE`, which makes the model
 `PARTIAL / INCONCLUSIVE`; a correct but unusual solution is therefore unscored.
+`unittest.main` may only be called directly, with no argument other than an
+integer literal `verbosity`.
 
 Limits: this is not a proof against arbitrary adversarial code. The gate relies
 on the reviewed allowlist and CPython behaving as modelled, and the kernel is

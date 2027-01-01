@@ -43,6 +43,7 @@ SMOKE_EXPECTED = {"start_key": "ALPHA-7319", "end_key": "OMEGA-4826"}
 SMOKE_PARAGRAPHS = {"1k": 55, "4k": 220}
 MONITOR_INTERVAL_SECONDS = 5.0
 UNLOAD_TIMEOUT_SECONDS = 30.0
+MODEL_LIST_TIMEOUT_SECONDS = 5.0
 
 
 class SafetyStop(Exception):
@@ -169,7 +170,8 @@ class _Monitor:
 
     def __exit__(self, *_exc: Any) -> None:
         self.done.set()
-        self.thread.join(timeout=2)
+        # Outlast a model-list read so it cannot overlap the final check.
+        self.thread.join(timeout=MODEL_LIST_TIMEOUT_SECONDS + 2)
         self._observe()
         self._check()
 
@@ -190,7 +192,13 @@ class _ModelRun:
     # -- runtime access -------------------------------------------------
 
     def _loaded(self, deadline: float) -> list[dict[str, Any]]:
-        return self.client.request("/api/ps", deadline=deadline).get("models", [])
+        """Return the loaded models; a response without a valid list raises ValueError."""
+        loaded = self.client.request("/api/ps", deadline=deadline).get("models")
+        if not isinstance(loaded, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get("name"), str) for entry in loaded
+        ):
+            raise ValueError("invalid model list")
+        return loaded
 
     def preflight(self) -> None:
         model = self.model
@@ -232,7 +240,10 @@ class _ModelRun:
             if values and model["think"] not in values:
                 raise NotImplementedError("runtime does not support the fixed reasoning setting")
             self.think = model["think"]
-        if self._loaded(deadline):
+        state = self._server_state()
+        if state == "UNKNOWN":
+            raise PermissionError("loaded models could not be read")
+        if state != "EMPTY":
             raise PermissionError("a model is already loaded; existing service use is not disturbed")
         size = installed.get("size")
         if type(size) is not int or available - size < minimum:
@@ -262,16 +273,21 @@ class _ModelRun:
     def _server_state(self) -> str:
         """Read-only view of /api/ps: EMPTY, OWN, OTHER, or UNKNOWN."""
         try:
-            loaded = self.client.request("/api/ps", deadline=time.monotonic() + 10).get("models")
-            if not isinstance(loaded, list):
-                return "UNKNOWN"
-            names = [entry["name"] for entry in loaded]
+            deadline = time.monotonic() + MODEL_LIST_TIMEOUT_SECONDS
+            names = [entry["name"] for entry in self._loaded(deadline)]
         except Exception:
             return "UNKNOWN"
         own = {self.model["tag"], self.model["tag"] + ":latest"}
         if any(name not in own for name in names):
             return "OTHER"
         return "OWN" if names else "EMPTY"
+
+    def _in_flight_stop(self) -> str | None:
+        """Stop reason while a request runs: host resources, then who else is loaded."""
+        return self.sample() or {
+            "OTHER": "another model was loaded during measurement",
+            "UNKNOWN": "loaded models could not be read",
+        }.get(self._server_state())
 
     def request(self, prompt: str, context: int, deadline: float) -> dict[str, Any]:
         payload = {
@@ -293,7 +309,7 @@ class _ModelRun:
         start = time.monotonic()
         body: dict[str, Any] = {}
         status, code = "SUCCESS", None
-        monitor = _Monitor(self.sample, self.host_reader)
+        monitor = _Monitor(self._in_flight_stop, self.host_reader)
         with monitor:
             try:
                 if start >= deadline:
@@ -316,14 +332,6 @@ class _ModelRun:
         swap_after = self.host_reader().get("swap_free_bytes")
         if monitor.stop_reason:
             status, code = "ERROR", "SAFETY_STOP"
-        elif status == "SUCCESS":
-            others = [
-                m.get("name") for m in self._loaded(time.monotonic() + 10)
-                if m.get("name") not in {self.model["tag"], self.model["tag"] + ":latest"}
-            ]
-            if others:
-                monitor.stop_reason = "another model was loaded during measurement"
-                status, code = "ERROR", "SAFETY_STOP"
         if monitor.minimum_available is not None:
             total = _mem_total()
             if total is not None:
@@ -364,7 +372,11 @@ class _ModelRun:
 
     def _observe_backend(self) -> None:
         names = {self.model["tag"], self.model["tag"] + ":latest"}
-        entry = next((m for m in self._loaded(time.monotonic() + 10) if m.get("name") in names), {})
+        try:
+            loaded = self._loaded(time.monotonic() + MODEL_LIST_TIMEOUT_SECONDS)
+        except Exception as exc:
+            raise SafetyStop("loaded models could not be read") from exc
+        entry = next((m for m in loaded if m["name"] in names), {})
         observed = "CPU" if entry.get("size_vram") == 0 else "UNKNOWN"
         # Any observation that is not CPU-only makes the whole run UNKNOWN.
         if not any(row["phase"] == "smoke" for row in self.rows[:-1]) or observed == "UNKNOWN":

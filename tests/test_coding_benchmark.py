@@ -534,7 +534,93 @@ UNVERIFIABLE_TESTS = (
 )
 
 
+class LoadedModelWatchTests(CodingSuiteCase):
+    MALFORMED = ({}, {"models": None}, {"models": {}}, {"models": ""}, {"models": [{}]})
+
+    def ps_client(self, body, *, after_chat=False, chat_error=None):
+        class Client(FakeClient):
+            def chat(self, payload, **kwargs):
+                if payload.get("keep_alive") != 0 and chat_error:
+                    self.chats.append(payload)
+                    raise chat_error
+                return super().chat(payload, **kwargs)
+
+            def request(self, path, payload=None, **kwargs):
+                if path == "/api/ps" and (self.chats or not after_chat):
+                    return body
+                return super().request(path, payload, **kwargs)
+
+        return Client()
+
+    def test_preflight_rejects_an_invalid_model_list(self):
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                client = self.ps_client(body)
+                summary = self.run_suite(client=client)
+                self.assertEqual(client.chats, [])
+                self.assertEqual(summary["execution_status"], "BLOCKED")
+
+    def assert_suite_stopped(self, client, reason):
+        summary = self.run_suite(client=client)
+        self.assertEqual(len(client.chats), 1)
+        self.assertEqual(summary["execution_status"], "BLOCKED")
+        self.assertIn(reason, summary["models"]["cascade-3"]["reason"])
+
+    def test_invalid_model_list_after_inference_stops_the_suite(self):
+        for body in self.MALFORMED:
+            with self.subTest(body=body):
+                self.assert_suite_stopped(
+                    self.ps_client(body, after_chat=True), "loaded models could not be read")
+
+    def test_another_model_stops_the_suite_even_if_the_request_failed(self):
+        other = {"models": [{"name": "someone-else:latest"}]}
+        for error in (TimeoutError("slow"), RuntimeError("refused")):
+            with self.subTest(error=type(error).__name__):
+                self.assert_suite_stopped(
+                    self.ps_client(other, after_chat=True, chat_error=error), "another model")
+
+    def test_another_model_aborts_the_request_in_flight(self):
+        aborted = threading.Event()
+
+        class Client(benchmark_tools.OllamaClient):
+            def request(self, path, payload=None, **kwargs):
+                return {"models": [{"name": "someone-else:latest"}]}
+
+            def chat(self, payload, *, on_abort=None, **kwargs):
+                on_abort(aborted.set)
+                if aborted.wait(3):
+                    raise RuntimeError("connection closed")
+                return {"message": {"content": "OK"}}
+
+        config = approved_config()
+        run = coding_benchmark._ModelRun(
+            config, config["models"][0], Client("http://127.0.0.1:11434", 5), (None, None), host())
+        with patch.object(coding_benchmark, "MONITOR_INTERVAL_SECONDS", 0.5):
+            result = run.request("prompt", 8192, time.monotonic() + 10)
+        self.assertTrue(aborted.is_set())
+        self.assertEqual(result["failure_code"], "SAFETY_STOP")
+
+
 class SourceGateTests(unittest.TestCase):
+    def test_unittest_main_takes_nothing_but_a_literal_verbosity(self):
+        header = "import unittest\nfrom unittest import main\n" + TESTS
+        guard = '\nif __name__ == "__main__":\n    '
+        for call in ("unittest.main()", "main()", "unittest.main(verbosity=2)"):
+            self.assertIsNone(
+                coding_source_gate.verify_source(header + guard + call + "\n", "mutation"), call)
+        for call in (
+            "unittest.main(testLoader=TotalTests())", "unittest.main(module='os')",
+            "unittest.main(testRunner=TotalTests)", "unittest.main(None)",
+            "unittest.main(argv=['x', 'os.abort'])", "unittest.main(defaultTest='os.abort')",
+            "unittest.main(**{'module': 'os'})", "unittest.main(*['os'])",
+            "unittest.main(verbosity=total([]))", "unittest.main(verbosity=True)",
+            "m = main", "m = unittest.main", "run(main)", "from unittest import main as z",
+        ):
+            for source in (header + call + "\n", header + guard + call + "\n"):
+                self.assertEqual(
+                    coding_source_gate.verify_source(source, "mutation"),
+                    "UNVERIFIABLE_SOURCE", call)
+
     def test_plain_solutions_are_verifiable(self):
         for source in (UNIQUE, UNIQUE_UNORDERED, PORT, PORT_LOOSE,
                        "def unique(xs):\n    seen = set()\n    return [x for x in xs "

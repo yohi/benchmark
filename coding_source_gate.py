@@ -106,12 +106,34 @@ def _test_classes(tree: ast.Module) -> tuple[set[int], set[str]]:
     return self_args, members
 
 
+def _plain_main_funcs(tree: ast.Module) -> set[int]:
+    """Ids of `main` references that are called with at most a literal verbosity.
+
+    Any other argument (loader, module, runner, argv, test names) reaches the harness.
+    """
+    return {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and not node.args and all(
+            keyword.arg == "verbosity" and isinstance(keyword.value, ast.Constant)
+            and type(keyword.value.value) is int
+            for keyword in node.keywords
+        )
+    }
+
+
 def _check(tree: ast.Module, kind: str) -> None:
     testing = kind == "mutation"
     modules, from_imports = IMPORTS[kind]
     attributes = TEST_ATTRIBUTES if testing else FUNCTION_ATTRIBUTES
     self_args, members = _test_classes(tree) if testing else (set(), set())
+    plain_main = _plain_main_funcs(tree)
     for node in ast.walk(tree):
+        if testing and id(node) not in plain_main and (
+            (isinstance(node, ast.Name) and node.id == "main")
+            or (isinstance(node, ast.Attribute) and node.attr == "main")
+        ):
+            raise _Rejected("main")
         if isinstance(node, ast.ClassDef):
             if not testing:
                 raise _Rejected("class")
@@ -154,7 +176,8 @@ def _check(tree: ast.Module, kind: str) -> None:
                 _binding_name(alias.asname or alias.name)
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if node.level or alias.name not in from_imports.get(node.module or "", ()):
+                renamed_main = alias.name == "main" and alias.asname not in (None, "main")
+                if renamed_main or node.level or alias.name not in from_imports.get(node.module or "", ()):
                     raise _Rejected(alias.name)
                 _binding_name(alias.asname or alias.name)
 
