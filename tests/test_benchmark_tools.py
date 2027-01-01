@@ -792,6 +792,16 @@ class RunAndCompareTests(unittest.TestCase):
                 save_run(root, "r1", summary, [])
             self.assertEqual(compare_runs(summary, None)["status"], "NO_BASELINE")
 
+    def test_save_run_rejects_path_traversal_run_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            outside = Path(directory) / "outside"
+
+            with self.assertRaisesRegex(ValueError, "run ID"):
+                save_run(root, "../outside", {"run_id": "../outside"}, [], report="fixture")
+
+            self.assertFalse(outside.exists())
+
     def test_compare_marks_different_conditions_as_reference_only(self):
         latest = {
             "run_id": "new",

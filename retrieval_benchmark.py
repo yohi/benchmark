@@ -226,7 +226,7 @@ def _percentile(values: list[float], percentile: float) -> float:
     ordered = sorted(values)
     if not ordered:
         raise ValueError("cannot calculate a percentile without measurements")
-    if percentile == 0.5 and len(ordered) % 2 == 0:
+    if math.isclose(percentile, 0.5, rel_tol=0.0, abs_tol=1e-12) and len(ordered) % 2 == 0:
         return statistics.median(ordered)
     return ordered[math.ceil(percentile * len(ordered)) - 1]
 

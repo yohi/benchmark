@@ -869,6 +869,8 @@ def save_run(
     *,
     report: str | None = None,
 ) -> Path:
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
+        raise ValueError("invalid run ID")
     run_dir = output_root / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")

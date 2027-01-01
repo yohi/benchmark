@@ -128,6 +128,13 @@ class RetrievalContractTests(unittest.TestCase):
         )
         self.assertEqual(missing_baseline["quality_gate"], "INCONCLUSIVE")
 
+    def test_percentile_treats_float_noise_around_p50_as_median(self):
+        self.assertEqual(retrieval_benchmark._percentile([10.0, 20.0], 0.5), 15.0)
+        self.assertEqual(
+            retrieval_benchmark._percentile([10.0, 20.0], 0.5 + 1e-13),
+            15.0,
+        )
+
     def test_embedding_gate_requires_same_corpus_bge_baseline(self):
         current = {"hit_at_20": 0.5, "corpus_hash": "same"}
         self.assertEqual(
