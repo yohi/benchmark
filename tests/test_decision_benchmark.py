@@ -1686,6 +1686,57 @@ class DecisionDenominatorAndBoundaryTests(unittest.TestCase):
                              (3, 2, 1))
             self.assertEqual((smoke["choice"]["planned"], smoke["choice"]["decisions"]), (3, 2))
 
+    def test_smoke_gate_failure_keeps_golden_not_run_and_saves_planned_breakdown(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = DecisionContractTests._approved_fixture_config(self, temporary_directory)
+            calls = []
+
+            def transport(url, payload, **kwargs):
+                calls.append(payload)
+                response = DecisionContractTests._expected_response(config, payload)
+                if payload["state"].get("ticket", "").startswith("I was charged"):
+                    response["answers"].pop("refund")  # Smoke gate fails, so Golden must not start
+                return response
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                decision_benchmark.run_decision_suite(config, results, transport=transport)
+            saved = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+
+            golden = saved["phases"]["golden"]
+            self.assertEqual(golden["status"], "NOT_RUN")
+            self.assertEqual((golden["completed"], golden["correct"], golden["not_run"]), (0, 0, 50))
+            self.assertEqual(golden["reason"], "Smoke gate did not pass; Golden was not run")
+
+            # No Golden inference: every recorded request belongs to Smoke or its warmup.
+            golden_text = (Path(decision_benchmark.__file__).parent
+                           / "ollama-systemone/datasets/engineering-routing-golden.jsonl").read_text(encoding="utf-8")
+            golden_tickets = {json.loads(line)["state"].get("ticket")
+                              for line in golden_text.splitlines() if line.strip()}
+            inference_tickets = {payload["state"].get("ticket") for payload in calls
+                                 if "warmup" not in payload["questions"]}
+            self.assertFalse(inference_tickets & golden_tickets)
+
+            # Planned counts per type come from the fixed golden file, with nothing scored.
+            expected_planned = {}
+            for line in golden_text.splitlines():
+                if line.strip():
+                    for question in json.loads(line)["questions"].values():
+                        expected_planned[question["type"]] = expected_planned.get(question["type"], 0) + 1
+            by_type = golden["by_question_type"]
+            self.assertEqual({k: v["planned"] for k, v in by_type.items()}, expected_planned)
+            for item in by_type.values():
+                self.assertEqual((item["decisions"], item["unscored"]), (0, item["planned"]))
+                self.assertIsNone(item["accuracy"])
+                self.assertEqual(item["thresholds"]["0.5"]["coverage"], 0.0)
+            self.assertEqual(sum(v["planned"] for v in golden["thresholds_by_provenance"].values()), 50)
+
+            # The saved JSON regenerates the same report, and the breakdown is visible.
+            first = decision_benchmark._render_decision_report(saved, [])
+            regenerated = decision_benchmark._render_decision_report(json.loads(json.dumps(saved)), [])
+            self.assertEqual(regenerated, first)
+            self.assertIn("| choice | 50 | 0 | 50 |", first)
+
 
 if __name__ == "__main__":
     unittest.main()

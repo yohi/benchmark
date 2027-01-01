@@ -1517,7 +1517,12 @@ def _run_model(
                 )
         else:
             phases["golden"]["reason"] = "Smoke gate did not pass; Golden was not run"
-            for case in _read_dataset(config, "golden"):
+            golden_rows = _read_dataset(config, "golden")
+            # Planned counts come from the hash-verified fixed dataset; nothing is scored here.
+            phases["golden"].update(
+                summarize_typed([], THRESHOLDS, _planned_by_type(golden_rows))
+            )
+            for case in golden_rows:
                 for name, question in case["questions"].items():
                     details.append(
                         _not_run_detail(
