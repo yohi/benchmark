@@ -735,7 +735,7 @@ class RetrievalContractTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 retrieval_benchmark.normalize_onnx_scores(output, count)
 
-    def test_onnx_adapter_scores_each_candidate_with_batch_size_one(self):
+    def test_onnx_adapter_checks_deadline_after_preprocessing_before_batch_one_run(self):
         session_runs = []
         tokenized_pairs = []
 
@@ -846,11 +846,37 @@ class RetrievalContractTests(unittest.TestCase):
                     ],
                     float("inf"),
                 )
+                successful_session_runs = list(session_runs)
+                successful_tokenized_pairs = list(tokenized_pairs)
+                session_runs.clear()
+                with (
+                    patch.object(
+                        retrieval_benchmark.time,
+                        "monotonic",
+                        side_effect=[0.0, 10.1],
+                    ),
+                    self.assertRaisesRegex(
+                        TimeoutError,
+                        "reranker query deadline exceeded",
+                    ),
+                ):
+                    infer("query", [{"content": "preprocessing-expired"}], 10.0)
+                self.assertEqual(session_runs, [])
 
-        self.assertEqual(len(session_runs), 3)
-        self.assertEqual([len(feed["input_ids"]) for feed in session_runs], [1, 1, 1])
         self.assertEqual(
-            tokenized_pairs,
+            tokenized_pairs[-2:],
+            [
+                ("query", "preprocessing-expired"),
+                ("query", "preprocessing-expired"),
+            ],
+        )
+        self.assertEqual(len(successful_session_runs), 3)
+        self.assertEqual(
+            [len(feed["input_ids"]) for feed in successful_session_runs],
+            [1, 1, 1],
+        )
+        self.assertEqual(
+            successful_tokenized_pairs,
             [
                 ("query", "a"),
                 ("query", "a"),

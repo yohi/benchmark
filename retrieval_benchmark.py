@@ -979,6 +979,8 @@ def build_onnx_reranker(model: dict[str, Any], *, threads: int, max_length: int)
                     feeds[name] = np.asarray(encoded[name], dtype=np.int32)
                 else:
                     raise ValueError(f"unsupported ONNX input dtype for {name}: {item.type}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("reranker query deadline exceeded")
             logits = session.run([output.name], feeds)
             if time.monotonic() > deadline:
                 raise TimeoutError("reranker query deadline exceeded")
