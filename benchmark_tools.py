@@ -1089,8 +1089,8 @@ def compare_runs(latest: dict[str, Any], baseline: dict[str, Any] | None) -> dic
     if right.get("runtime_version") is None:
         right["runtime_version"] = baseline.get("identity", {}).get("ollama_version")
     keys = (
-        "suite_id", "measurement_source", "dataset_hash", "policy_hash", "runtime", "runtime_version",
-        "backend", "host", "conditions", "model_identity"
+        "suite_id", "measurement_source", "dataset_hash", "policy_hash", "evaluation_contract_version",
+        "runtime", "runtime_version", "backend", "host", "conditions", "model_identity"
     )
     differences = {key: {"latest": left.get(key), "baseline": right.get(key)} for key in keys if left.get(key) != right.get(key)}
     incomplete = [

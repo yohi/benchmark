@@ -28,11 +28,17 @@ if str(SYSTEMONE_SRC) not in sys.path:
     sys.path.insert(0, str(SYSTEMONE_SRC))
 
 from systemone_bench.decision_metrics import (  # noqa: E402
+    DERIVED_DECISION_PROBABILITY,
+    EVALUATION_CONTRACT_VERSION,
+    NATIVE_CONFIDENCE,
     answer_value,
     correct,
+    noul_decision,
     parse_thresholds,
     summarize_provider,
+    summarize_typed,
     validate_confidence,
+    validate_noul_probability,
 )
 
 DEFAULT_CONFIG = Path(__file__).with_name("benchmark-decision.json")
@@ -302,12 +308,31 @@ def load_decision_config(path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
     return config
 
 
+def _evaluate_noul(answer: dict[str, Any], expected: Any) -> dict[str, Any]:
+    # Official noul output has no confidence: only the probability p that the answer is true.
+    probability = validate_noul_probability(answer.get("noul"))
+    if not isinstance(expected, bool):
+        raise ValueError("noul expectation must be boolean")
+    prediction, selected = noul_decision(probability)
+    return {
+        "prediction": prediction,
+        "expected": expected,
+        "correct": correct(prediction, expected, "noul"),
+        "confidence": None,
+        "confidence_provenance": DERIVED_DECISION_PROBABILITY,
+        "decision_probability": selected,
+        "noul_probability": probability,
+    }
+
+
 def evaluate_answer(
     question: dict[str, Any], answer: Any, expected: Any
 ) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise ValueError("answer must be an object")
     qtype = question.get("type")
+    if qtype == "noul":
+        return _evaluate_noul(answer, expected)
     prediction = answer_value(answer, qtype)
     if qtype == "choice":
         if not isinstance(prediction, str) or prediction not in question.get("criteria", {}):
@@ -337,6 +362,9 @@ def evaluate_answer(
         "expected": expected,
         "correct": correct(prediction, expected, qtype),
         "confidence": confidence,
+        "confidence_provenance": NATIVE_CONFIDENCE,
+        "decision_probability": None,
+        "noul_probability": None,
     }
 
 
@@ -1031,6 +1059,9 @@ def _phase_rows(
             else None
         ),
     })
+    metrics.update(
+        summarize_typed(metrics_details, THRESHOLDS if phase == "golden" else [0.5])
+    )
     return details, metrics
 
 
@@ -1144,6 +1175,42 @@ def _render_decision_report(summary: dict[str, Any], details: list[dict[str, Any
             f"{item['coverage'] if item['coverage'] is not None else 'UNKNOWN'} | "
             f"{item['accuracy'] if item['accuracy'] is not None else 'UNKNOWN'} |"
         )
+    lines.extend([
+        "",
+        "## Typed evaluation",
+        "",
+        f"- Evaluation contract: `{summary.get('evaluation_contract_version', 'UNKNOWN (saved before decision-typed-v2)')}`",
+        "- Native confidence and derived decision probability are reported separately and never merged.",
+    ])
+    for phase in ("smoke", "golden"):
+        item = phases[phase]
+        lines.extend(["", f"### {phase}", ""])
+        by_type = item.get("by_question_type")
+        if by_type is None:
+            lines.append("- Typed breakdown: NOT_RECORDED")
+            continue
+        lines.extend(["| Question type | Decisions | Accuracy | Provenance |", "|---|---:|---:|---|"])
+        for qtype, value in by_type.items():
+            lines.append(
+                f"| {qtype} | {value['decisions']} | {show(value['accuracy'])} | {', '.join(value['provenance'])} |"
+            )
+        by_provenance = item.get("thresholds_by_provenance", {})
+        for provenance in (NATIVE_CONFIDENCE, DERIVED_DECISION_PROBABILITY):
+            if provenance not in by_provenance:
+                continue
+            value = by_provenance[provenance]
+            lines.extend([
+                "",
+                f"Provenance `{provenance}` ({value['decisions']} decisions)",
+                "",
+                "| Threshold | Accepted | Errors | Coverage | Accepted accuracy |",
+                "|---:|---:|---:|---:|---:|",
+            ])
+            for threshold, row in value["thresholds"].items():
+                lines.append(
+                    f"| {threshold} | {row['accepted']} | {row['accepted_errors']} | "
+                    f"{show(row['coverage'])} | {show(row['accuracy'])} |"
+                )
     lines.extend(["", "## Details", "", f"- Recorded decision rows: {len(details)}",
                   f"- Golden error confidence values: `{phases['golden'].get('error_confidence', [])}`",
                   "- Confidence is a model output, not a calibrated correctness probability.",
@@ -1228,6 +1295,7 @@ def _run_model(
             json.dumps(identity["dataset_hashes"], sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest(),
         "policy_hash": identity["policy_hash"],
+        "evaluation_contract_version": EVALUATION_CONTRACT_VERSION,
         "benchmark_commit": identity["benchmark_commit"],
         "working_tree_dirty": _worktree_dirty(),
         "quality_judgment": "INCONCLUSIVE",
@@ -1240,6 +1308,7 @@ def _run_model(
         "identity": identity,
         "comparison_identity": {
             "suite_id": config["suite_id"],
+            "evaluation_contract_version": EVALUATION_CONTRACT_VERSION,
             "measurement_source": "fixture" if transport is not None else "runtime",
             "dataset_hash": hashlib.sha256(
                 json.dumps(identity["dataset_hashes"], sort_keys=True, separators=(",", ":")).encode()

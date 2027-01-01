@@ -32,11 +32,13 @@ from decision_benchmark import (
 )
 from benchmark_tools import compare_runs, main as benchmark_main
 from systemone_bench.decision_metrics import (
+    EVALUATION_CONTRACT_VERSION,
     answer_confidence,
     answer_value,
     correct,
     parse_thresholds,
     summarize_provider,
+    summarize_typed,
     validate_confidence,
 )
 
@@ -734,6 +736,10 @@ class DecisionContractTests(unittest.TestCase):
                     answers = {}
                     for name, question in questions.items():
                         value = row["expected"][name]
+                        if question["type"] == "noul":
+                            # Official noul output: probability that the answer is true, no confidence.
+                            answers[name] = {"noul": 0.99 if value else 0.01}
+                            continue
                         answers[name] = {
                             "choice" if question["type"] == "choice" else question["type"]: value,
                             "confidence": 0.99,
@@ -1438,6 +1444,112 @@ class DecisionContractTests(unittest.TestCase):
                 code = benchmark_main(["report", "--results", str(results)])
             self.assertEqual(code, 0)
             self.assertIn("Decision benchmark report", (run_dir / "report.md").read_text())
+
+
+class DecisionTypedEvaluationTests(unittest.TestCase):
+    NOUL = {"type": "noul"}
+
+    def test_noul_boundaries_select_true_at_half_and_derive_selected_probability(self):
+        cases = [
+            (0.0, False, 1.0),
+            (0.1, False, 0.9),
+            (0.5, True, 0.5),
+            (0.9, True, 0.9),
+            (1.0, True, 1.0),
+        ]
+        for probability, prediction, selected in cases:
+            with self.subTest(probability=probability):
+                row = evaluate_answer(self.NOUL, {"noul": probability}, prediction)
+                self.assertEqual(row["prediction"], prediction)
+                self.assertTrue(row["correct"])
+                self.assertEqual(row["noul_probability"], probability)
+                self.assertAlmostEqual(row["decision_probability"], selected)
+                self.assertEqual(row["confidence_provenance"], "DERIVED_DECISION_PROBABILITY")
+                self.assertIsNone(row["confidence"])
+
+    def test_noul_correctness_uses_the_selected_answer(self):
+        self.assertFalse(evaluate_answer(self.NOUL, {"noul": 0.9}, False)["correct"])
+        self.assertTrue(evaluate_answer(self.NOUL, {"noul": 0.2}, False)["correct"])
+
+    def test_noul_does_not_require_or_use_a_confidence_field(self):
+        row = evaluate_answer(self.NOUL, {"noul": 0.75}, True)
+        self.assertIsNone(row["confidence"])
+        self.assertEqual(row["decision_probability"], 0.75)
+
+    def test_noul_rejects_missing_null_string_bool_and_non_finite_values(self):
+        bad_values = [None, "0.9", True, False, float("nan"), float("inf"), float("-inf"),
+                      -0.01, 1.01, Decimal("NaN"), Decimal("Infinity")]
+        for value in bad_values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                evaluate_answer(self.NOUL, {"noul": value}, True)
+        with self.subTest(missing=True), self.assertRaises(ValueError):
+            evaluate_answer(self.NOUL, {}, True)
+
+    def test_noul_expectation_must_be_boolean(self):
+        with self.assertRaises(ValueError):
+            evaluate_answer(self.NOUL, {"noul": 0.9}, None)
+
+    def test_choice_without_confidence_is_still_rejected(self):
+        question = {"type": "choice", "criteria": {"review": "Review"}}
+        with self.assertRaisesRegex(ValueError, "confidence is required"):
+            evaluate_answer(question, {"choice": "review"}, "review")
+        row = evaluate_answer(question, {"choice": "review", "confidence": 0.8}, "review")
+        self.assertEqual(row["confidence_provenance"], "NATIVE_CONFIDENCE")
+        self.assertIsNone(row["decision_probability"])
+
+    def test_provenance_groups_are_not_merged(self):
+        rows = [
+            {"model": "m", "case_id": "c1", "pass": 1, "latency_ms": 1.0, "type": "choice",
+             "correct": True, "confidence": 0.95, "expected": "a", "prediction": "a",
+             "confidence_provenance": "NATIVE_CONFIDENCE", "decision_probability": None},
+            {"model": "m", "case_id": "c1", "pass": 1, "latency_ms": 1.0, "type": "noul",
+             "correct": False, "confidence": None, "expected": True, "prediction": True,
+             "confidence_provenance": "DERIVED_DECISION_PROBABILITY", "decision_probability": 0.6},
+        ]
+        typed = summarize_typed(rows, [0.5, 0.9])
+        native = typed["thresholds_by_provenance"]["NATIVE_CONFIDENCE"]
+        derived = typed["thresholds_by_provenance"]["DERIVED_DECISION_PROBABILITY"]
+        self.assertEqual(native["decisions"], 1)
+        self.assertEqual(native["thresholds"]["0.9"]["accepted"], 1)
+        self.assertEqual(derived["decisions"], 1)
+        self.assertEqual(derived["thresholds"]["0.5"]["accepted"], 1)
+        self.assertEqual(derived["thresholds"]["0.5"]["accepted_errors"], 1)
+        self.assertEqual(derived["thresholds"]["0.9"]["accepted"], 0)
+        self.assertEqual(typed["by_question_type"]["noul"]["provenance"], ["DERIVED_DECISION_PROBABILITY"])
+        self.assertEqual(typed["by_question_type"]["choice"]["accuracy"], 1.0)
+
+    def test_native_choice_results_match_the_existing_aggregation(self):
+        rows = [
+            {"model": "m", "case_id": f"c{i}", "pass": 1, "latency_ms": 10.0 + i, "type": "choice",
+             "correct": i % 2 == 0, "confidence": 0.5 + i / 20, "expected": "a",
+             "prediction": "a", "confidence_provenance": "NATIVE_CONFIDENCE",
+             "decision_probability": None}
+            for i in range(10)
+        ]
+        existing = summarize_provider(rows, "m", [0.5, 0.7, 0.9], expected_decisions=10)
+        typed = summarize_typed(rows, [0.5, 0.7, 0.9])
+        self.assertEqual(
+            typed["thresholds_by_provenance"]["NATIVE_CONFIDENCE"]["thresholds"],
+            {key: {k: v for k, v in value.items() if k != "escalation_rate"}
+             for key, value in existing["thresholds"].items()},
+        )
+
+    def test_contract_version_and_legacy_report_are_recorded_explicitly(self):
+        self.assertEqual(EVALUATION_CONTRACT_VERSION, "decision-typed-v2")
+        legacy = {
+            "run_id": "legacy", "execution_status": "PARTIAL", "evaluation_status": "INCONCLUSIVE",
+            "identity": {"model": {"model_id": "m"}, "runtime": "llama.cpp",
+                         "runtime_version": "b1", "backend": "CPU"},
+            "metrics": {}, "phases": {
+                "smoke": {"status": "PARTIAL", "requests": 3, "expected": 6, "correct": 0,
+                          "failed": 0, "not_run": 6, "warm_p50_ms": None, "reason": "x"},
+                "golden": {"status": "NOT_RUN", "requests": 50, "expected": 50, "correct": 0,
+                           "failed": 0, "not_run": 50, "warm_p50_ms": None, "reason": "x"},
+            },
+        }
+        report = decision_benchmark._render_decision_report(legacy, [])
+        self.assertIn("UNKNOWN (saved before decision-typed-v2)", report)
+        self.assertIn("Typed breakdown: NOT_RECORDED", report)
 
 
 if __name__ == "__main__":

@@ -178,6 +178,20 @@ is a preliminary result only; it does not establish a 1% production risk bound
 or approve production adoption. Confidence is not treated as calibrated
 probability. Raw model responses are not persisted.
 
+Evaluation contract `decision-typed-v2` (recorded as `evaluation_contract_version`;
+results without it are the earlier contract and are never compared as the same
+metric). `choice` and `score` keep the native `confidence` requirement, range,
+threshold, coverage, and accepted-error rules unchanged. `noul` has no official
+confidence: its `noul` value is the probability p that the answer is true. It
+must be a finite number from 0 to 1 (missing, null, string, boolean, NaN, and
+infinite values are rejected). The answer is True when p >= 0.5, so p = 0.5
+selects True. The selected-answer probability is p for True and 1 - p for False
+and is stored as `decision_probability` with provenance `DERIVED_DECISION_PROBABILITY`.
+It is a derivation, not a model-returned confidence, and it is never written into
+the raw response. Thresholds, coverage, and accepted errors are reported per
+provenance and per question type; the two provenances are not merged. Golden
+contains only `choice` questions, so its gate is unchanged.
+
 Results still use `results/<run-id>/{summary.json,details.jsonl,report.md}`.
 Decision runs retain phase/request/decision counts and record unrun Golden
 cases when a smoke gate stops progression. `make report` and `make compare`

@@ -96,6 +96,95 @@ def validate_confidence(value: Any) -> float | None:
     return float(value)
 
 
+NATIVE_CONFIDENCE = "NATIVE_CONFIDENCE"
+DERIVED_DECISION_PROBABILITY = "DERIVED_DECISION_PROBABILITY"
+NOUL_BOUNDARY = 0.5
+EVALUATION_CONTRACT_VERSION = "decision-typed-v2"
+
+
+def validate_noul_probability(value: Any) -> float:
+    """Official noul output: the probability that the answer is true."""
+    if value is None or isinstance(value, bool) or not isinstance(value, _NUMERIC_TYPES):
+        raise ValueError("noul probability must be a finite number between 0 and 1")
+    if isinstance(value, Decimal):
+        finite = value.is_finite()
+    elif isinstance(value, float):
+        finite = math.isfinite(value)
+    else:
+        finite = True
+    if not finite or not 0.0 <= value <= 1.0:
+        raise ValueError("noul probability must be a finite number between 0 and 1")
+    return float(value)
+
+
+def noul_decision(probability: float) -> tuple[bool, float]:
+    """Return the selected answer and its derived probability.
+
+    The boundary is the existing noul rule (value >= 0.5), so p == 0.5 selects True.
+    The selected-answer probability is p for True and 1 - p for False; it is a
+    derivation, not a confidence returned by the model.
+    """
+    prediction = probability >= NOUL_BOUNDARY
+    selected = probability if prediction else 1.0 - probability
+    return prediction, selected
+
+
+def _eligibility_value(row: dict[str, Any]) -> float | None:
+    if row.get("confidence_provenance") == DERIVED_DECISION_PROBABILITY:
+        return row.get("decision_probability")
+    return validate_confidence(row.get("confidence"))
+
+
+def _threshold_table(
+    rows: list[dict[str, Any]], thresholds: list[float], denominator: int
+) -> dict[str, Any]:
+    table: dict[str, Any] = {}
+    for threshold in thresholds:
+        eligible = [
+            row
+            for row in rows
+            if (value := _eligibility_value(row)) is not None and value >= threshold
+        ]
+        accepted_errors = sum(not bool(row["correct"]) for row in eligible)
+        coverage = len(eligible) / denominator if denominator else None
+        table[str(threshold)] = {
+            "accepted": len(eligible),
+            "accepted_errors": accepted_errors,
+            "coverage": round(coverage, 6) if coverage is not None else None,
+            "accuracy": (
+                round((len(eligible) - accepted_errors) / len(eligible), 6)
+                if eligible
+                else None
+            ),
+            "n": len(eligible),
+        }
+    return table
+
+
+def summarize_typed(
+    details: list[dict[str, Any]], thresholds: list[float]
+) -> dict[str, Any]:
+    """Aggregate by confidence provenance and by question type without merging sources."""
+    labeled = [row for row in details if row.get("correct") is not None]
+    by_provenance: dict[str, Any] = {}
+    for provenance in (NATIVE_CONFIDENCE, DERIVED_DECISION_PROBABILITY):
+        group = [row for row in labeled if row.get("confidence_provenance") == provenance]
+        by_provenance[provenance] = {
+            "decisions": len(group),
+            "thresholds": _threshold_table(group, thresholds, len(group)),
+        }
+    by_type: dict[str, Any] = {}
+    for qtype in sorted({str(row.get("type")) for row in labeled}):
+        group = [row for row in labeled if str(row.get("type")) == qtype]
+        by_type[qtype] = {
+            "decisions": len(group),
+            "accuracy": round(sum(bool(row["correct"]) for row in group) / len(group), 6),
+            "provenance": sorted({str(row.get("confidence_provenance")) for row in group}),
+            "thresholds": _threshold_table(group, thresholds, len(group)),
+        }
+    return {"thresholds_by_provenance": by_provenance, "by_question_type": by_type}
+
+
 def summarize_provider(
     details: list[dict[str, Any]],
     provider_name: str,
