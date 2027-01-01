@@ -129,13 +129,14 @@ def summarize_provider(
     if denominator < len(labeled) or denominator < 0:
         raise ValueError("expected_decisions cannot be less than completed labeled decisions")
 
+    mean_latency = statistics.mean(latencies) if latencies else None
     summary: dict[str, Any] = {
         "requests": len(latencies),
         "decisions": len(rows),
         "latency_ms": {
             key: round(value, 3)
             for key, value in {
-                "mean": statistics.mean(latencies) if latencies else math.nan,
+                "mean": mean_latency if mean_latency is not None else math.nan,
                 "p50": percentile(latencies, 0.50),
                 "p90": percentile(latencies, 0.90),
                 "p95": percentile(latencies, 0.95),
@@ -143,7 +144,7 @@ def summarize_provider(
             }.items()
         },
         "requests_per_second": (
-            round(1000.0 / statistics.mean(latencies), 3) if latencies else None
+            round(1000.0 / mean_latency, 3) if mean_latency else None
         ),
         "accuracy": (
             round(sum(bool(row["correct"]) for row in labeled) / len(labeled), 6)

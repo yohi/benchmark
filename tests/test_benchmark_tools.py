@@ -823,6 +823,7 @@ class RunAndCompareTests(unittest.TestCase):
                 "dataset_hash": "dataset",
                 "policy_hash": "policy",
                 "runtime": "ollama",
+                "runtime_version": "0.5.7",
                 "backend": "CPU",
                 "conditions": {"threads": 16},
                 "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
@@ -849,6 +850,7 @@ class RunAndCompareTests(unittest.TestCase):
                 "dataset_hash": "dataset",
                 "policy_hash": "policy",
                 "runtime": "ollama",
+                "runtime_version": "0.5.7",
                 "backend": "CPU",
                 "conditions": {"threads": 16},
                 "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
@@ -868,6 +870,7 @@ class RunAndCompareTests(unittest.TestCase):
             "dataset_hash": "d",
             "policy_hash": "p",
             "runtime": "ollama",
+            "runtime_version": "0.5.7",
             "backend": "CPU",
             "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
             "conditions": {"threads": 16},
@@ -899,11 +902,82 @@ class RunAndCompareTests(unittest.TestCase):
                 self.assertEqual(result["status"], "REFERENCE_ONLY")
                 self.assertFalse(result["performance_regression_judged"])
 
+    def test_compare_refuses_unknown_non_decision_runtime_version(self):
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {
+                "id": "lfm3",
+                "tag": "lfm3",
+                "digest": "sha256:" + "a" * 64,
+            },
+        }
+
+        def run(run_id, runtime_version):
+            return {
+                "run_id": run_id,
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "comparison_identity": {
+                    **identity,
+                    "runtime_version": runtime_version,
+                },
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        for runtime_version in (None, "UNKNOWN"):
+            with self.subTest(runtime_version=runtime_version):
+                result = compare_runs(
+                    run("latest", runtime_version),
+                    run("baseline", runtime_version),
+                )
+                self.assertEqual(result["status"], "REFERENCE_ONLY")
+                self.assertFalse(result["performance_regression_judged"])
+
+    def test_compare_uses_ollama_version_fallback_for_non_decision_runs(self):
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {
+                "id": "lfm3",
+                "tag": "lfm3",
+                "digest": "sha256:" + "a" * 64,
+            },
+        }
+
+        def run(run_id):
+            return {
+                "run_id": run_id,
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "identity": {"ollama_version": "0.5.7"},
+                "comparison_identity": {**identity, "runtime_version": None},
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        self.assertEqual(
+            compare_runs(run("latest"), run("baseline"))["status"],
+            "COMPARABLE",
+        )
+
     def test_comparable_runs_allow_offline_performance_comparison(self):
         identity = {
             "dataset_hash": "d",
             "policy_hash": "p",
             "runtime": "ollama",
+            "runtime_version": "0.5.7",
             "backend": "CPU",
             "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
             "conditions": {"threads": 16},

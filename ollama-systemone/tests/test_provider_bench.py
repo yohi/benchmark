@@ -212,6 +212,24 @@ class ProviderBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["usage"]["requests_with_usage"], 2)
         self.assertEqual(result["usage"]["totals"]["input_tokens"], 300)
 
+    def test_summarize_provider_returns_no_rate_for_zero_mean_latency(self) -> None:
+        details = [
+            {
+                "model": "p",
+                "case_id": "1",
+                "pass": 1,
+                "latency_ms": 0.0,
+                "correct": True,
+                "confidence": 0.9,
+                "expected": "implementation",
+                "prediction": "implementation",
+            }
+        ]
+
+        result = summarize_provider(details, "p", [0.8])
+
+        self.assertIsNone(result["requests_per_second"])
+
 
 if __name__ == "__main__":
     unittest.main()

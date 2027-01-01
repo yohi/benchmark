@@ -725,7 +725,7 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
     runtime_version = identity.get("runtime_version")
     if runtime_version is None and not decision_suite:
         runtime_version = run.get("identity", {}).get("ollama_version")
-    if decision_suite and (runtime_version is None or _identity_has_unknown(runtime_version)):
+    if runtime_version is None or _identity_has_unknown(runtime_version):
         return False
     model = identity.get("model_identity")
     model_keys = (
