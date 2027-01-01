@@ -34,7 +34,9 @@ MAX_TARGET_CALLS = 200
 MAX_ITEMS = 1000
 MAX_NUMBER = 10**12
 # Observation errors that say nothing about the model; such results are never scored.
-UNSCORABLE_ERRORS = frozenset({"TASK_TIMEOUT", "SANDBOX_INFRA_FAILED"})
+UNSCORABLE_ERRORS = frozenset(
+    {"TASK_TIMEOUT", "SANDBOX_INFRA_FAILED", "SANDBOX_TERMINATED_UNKNOWN"}
+)
 CGROUP_PROPERTIES = (
     "MemoryMax=512M", "MemorySwapMax=0", "TasksMax=32", "CPUQuota=100%",
     "RuntimeMaxSec=12",
@@ -316,14 +318,11 @@ class Sandbox:
         if not ready:
             # No generated code has run yet, so this cannot be the model's fault.
             return {"error": "SANDBOX_INFRA_FAILED"}
-        if timed_out.is_set():
-            return {"error": "TIMEOUT"}
-        if failure:
+        if failure == "OUTPUT_LIMIT":  # A limit the host itself observed and enforced.
             return {"error": failure}
-        if process.returncode != 0:
-            return {"error": "PROCESS_FAILED"}
-        if observation is None:
-            return {"error": "INVALID_SANDBOX_OUTPUT"}
+        if timed_out.is_set() or failure or process.returncode != 0 or observation is None:
+            # Nothing shows whether the code or something outside it ended the run.
+            return {"error": "SANDBOX_TERMINATED_UNKNOWN"}
         return observation
 
     def probe(self) -> tuple[bool, str | None]:

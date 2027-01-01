@@ -672,6 +672,16 @@ if mode == "dies-after-ready":
     sys.exit(3)
 if mode == "hangs":
     time.sleep(30)
+if mode == "exits-without-data":
+    sys.exit(0)
+if mode == "garbage":
+    print("not json", flush=True)
+if mode == "floods":
+    print("x" * 100000, flush=True)
+if mode == "reports-error":
+    send(data={"error": "TypeError"})
+if mode == "solves":
+    send(data={"value": list(dict.fromkeys(request["args"][0])), "args_after": request["args"]})
 if mode == "answers":
     send(data={"value": [], "args_after": request["args"]})
 """
@@ -789,9 +799,38 @@ class ModelStatePreconditionTests(CodingSuiteCase):
                     return {}
                 return super().request(path, payload, **kwargs)
 
+        client = Client()
         with patch.object(coding_benchmark, "UNLOAD_TIMEOUT_SECONDS", 0.2):
-            self.run_suite(client=Client())
-        self.assertEqual(self.cold_16k()[0]["failure_code"], "UNLOAD_UNCONFIRMED")
+            summary = self.run_suite(client=client)
+        self.assert_stopped_before_16k(summary, client, "SERVER_STATE_UNKNOWN")
+
+    def assert_stopped_before_16k(self, summary, client, code):
+        self.assertEqual([(r["execution_status"], r["failure_code"]) for r in self.cold_16k()],
+                         [("NOT_RUN", code)])
+        self.assertEqual({p["options"]["num_ctx"] for p in client.chats}, {8192})
+        self.assertEqual({p["model"] for p in client.chats}, {"nemotron-cascade-3"})
+        self.assertEqual(summary["execution_status"], "BLOCKED")
+        self.assertEqual(summary["counts"], {"passed": 0, "failed": 0, "not_run": 12})
+
+    def test_another_model_before_16k_stops_without_touching_it(self):
+        for own_stays in (False, True):
+            unloaded = []
+
+            class Client(FakeClient):
+                def chat(self, payload, **kwargs):
+                    if payload.get("keep_alive") == 0:
+                        unloaded.append(payload["model"])
+                        self.loaded.append("bge-m3:latest")
+                        if own_stays:
+                            return {"done": True}
+                    return super().chat(payload, **kwargs)
+
+            client = Client()
+            with patch.object(coding_benchmark, "UNLOAD_TIMEOUT_SECONDS", 0.2):
+                summary = self.run_suite(client=client)
+            self.assert_stopped_before_16k(summary, client, "OTHER_MODEL_LOADED")
+            self.assertIn("bge-m3:latest", client.loaded)
+            self.assertEqual(set(unloaded), {"nemotron-cascade-3"})
 
     def test_confirmed_unload_measures_16k_and_touches_only_the_own_tag(self):
         unloaded = []
@@ -845,9 +884,48 @@ class SandboxAttributionTests(CodingSuiteCase):
             grade = self.grader.grade(self.cases[0], UNIQUE)
         self.assertEqual((grade["passed"], grade["failure_code"]), (None, "SANDBOX_INFRA_FAILED"))
 
-    def test_failure_after_ready_is_a_model_failure(self):
-        self.assertEqual(self.grade("dies-after-ready"), (False, "PROCESS_FAILED"))
+    def test_unknown_termination_after_ready_is_unscored(self):
+        unknown = (None, "SANDBOX_TERMINATED_UNKNOWN")
+        for mode in ("dies-after-ready", "exits-without-data", "garbage"):
+            self.assertEqual(self.grade(mode), unknown, mode)
+        with patch.object(coding_sandbox, "WALL_TIMEOUT_SECONDS", 1):
+            self.assertEqual(self.grade("hangs"), unknown)
+
+    def test_observed_results_after_ready_are_still_scored(self):
+        self.assertEqual(self.grade("solves"), (True, None))
         self.assertEqual(self.grade("answers"), (False, "TEST_FAILED"))
+        self.assertEqual(self.grade("reports-error"), (False, "TypeError"))
+        self.assertEqual(self.grade("floods"), (False, "OUTPUT_LIMIT"))
+
+    def grade_mutation(self, unknown_at=None, claims_success_on_mutants=False):
+        """Feed synthetic observations; run 0 is the correct code, 1-4 are mutants."""
+        probes = [[], [{"price": 2, "qty": 0}], [{"price": 1, "qty": 1}] * 2, [{"price": 1, "qty": -1}]]
+        runs = []
+
+        def run(request, serve=None, deadline=None):
+            runs.append(request)
+            if len(runs) - 1 == unknown_at:
+                return {"error": "SANDBOX_TERMINATED_UNKNOWN"}
+            for items in probes:
+                serve(items)
+            return {"ran": 4, "successful": len(runs) == 1 or claims_success_on_mutants}
+
+        with patch.object(self.grader, "_run", side_effect=run):
+            return self.grader.grade(self.cases[2], TESTS)
+
+    def test_unknown_termination_at_any_mutation_run_leaves_the_case_unscored(self):
+        for position in range(5):
+            for survives in (False, True):
+                if survives and position == 0:
+                    continue
+                grade = self.grade_mutation(position, survives)
+                self.assertEqual((grade["passed"], grade["failure_code"]),
+                                 (None, "SANDBOX_TERMINATED_UNKNOWN"), position)
+
+    def test_complete_mutation_observations_are_scored(self):
+        self.assertTrue(self.grade_mutation()["passed"])
+        grade = self.grade_mutation(claims_success_on_mutants=True)
+        self.assertEqual((grade["passed"], grade["failure_code"]), (False, "MUTANT_SURVIVED"))
 
     def test_infrastructure_failure_during_a_mutant_run_is_unscored(self):
         def run(request, serve=None, deadline=None, calls=[]):

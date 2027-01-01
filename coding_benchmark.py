@@ -259,6 +259,20 @@ class _ModelRun:
         except Exception:
             return False
 
+    def _server_state(self) -> str:
+        """Read-only view of /api/ps: EMPTY, OWN, OTHER, or UNKNOWN."""
+        try:
+            loaded = self.client.request("/api/ps", deadline=time.monotonic() + 10).get("models")
+            if not isinstance(loaded, list):
+                return "UNKNOWN"
+            names = [entry["name"] for entry in loaded]
+        except Exception:
+            return "UNKNOWN"
+        own = {self.model["tag"], self.model["tag"] + ":latest"}
+        if any(name not in own for name in names):
+            return "OTHER"
+        return "OWN" if names else "EMPTY"
+
     def request(self, prompt: str, context: int, deadline: float) -> dict[str, Any]:
         payload = {
             "model": self.model["tag"],
@@ -363,14 +377,7 @@ class _ModelRun:
         plan = (("cold", "1k"), ("warmup", "warmup"), ("warm", "1k"), ("warm", "4k"))
         for context in self.runtime["context_lengths"]:
             if context != self.runtime["context_lengths"][0]:
-                # A cold measurement requires a confirmed unload.
-                if not self.unload():
-                    self.rows.append({
-                        "phase": "smoke", "case_id": f"{context}-cold-1k", "context_length": context,
-                        "stage": "cold", "input_id": "1k", "passed": None, "elapsed_ms": None,
-                        "execution_status": "NOT_RUN", "failure_code": "UNLOAD_UNCONFIRMED",
-                        "metrics": {},
-                    })
+                if not self._ready_for_cold(context):
                     return "PASS_8K_ONLY"
             for stage, input_id in plan:
                 prompt = "Return exactly OK." if stage == "warmup" else smoke_prompt(input_id)
@@ -395,6 +402,25 @@ class _ModelRun:
                     return "FAIL" if context == self.runtime["context_lengths"][0] else "PASS_8K_ONLY"
                 self._observe_backend()
         return "PASS"
+
+    def _ready_for_cold(self, context: int) -> bool:
+        """A cold request needs a confirmed unload and a valid, empty model list."""
+        unloaded = self.unload()
+        state = self._server_state()
+        if state == "EMPTY" and unloaded:
+            return True
+        code, stop = {
+            "OTHER": ("OTHER_MODEL_LOADED", "another model was loaded during measurement"),
+            "UNKNOWN": ("SERVER_STATE_UNKNOWN", "loaded models could not be read"),
+        }.get(state, ("UNLOAD_UNCONFIRMED", None))
+        self.rows.append({
+            "phase": "smoke", "case_id": f"{context}-cold-1k", "context_length": context,
+            "stage": "cold", "input_id": "1k", "passed": None, "elapsed_ms": None,
+            "execution_status": "NOT_RUN", "failure_code": code, "metrics": {},
+        })
+        if stop:  # Any further request could run next to someone else's model.
+            raise SafetyStop(stop)
+        return False
 
     def warmup_cases(self) -> bool:
         """Reload at the case context so load time is not charged to C01."""

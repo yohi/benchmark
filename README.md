@@ -88,8 +88,9 @@ Requests send `num_gpu: 0`; the backend is `CPU` only when `/api/ps` reports
 Smoke runs per model at 8K, then 16K only if 8K completed: cold (1K), one
 warmup (excluded), warm 1K and warm 4K. A second, excluded warmup reloads 8K
 before the cases. A context's cold load is measured only after `/api/ps` confirms
-the run's own model is unloaded; otherwise it is `NOT_RUN / UNLOAD_UNCONFIRMED`
-and that context is skipped. If the case warmup fails, none of that model's cases
+the run's own model is unloaded and the list is empty. If only the own model
+remains, that context is `NOT_RUN / UNLOAD_UNCONFIRMED` and skipped; if another
+model is listed or the list cannot be read, the suite stops without touching it. If the case warmup fails, none of that model's cases
 (including R01-R03) run (`CASE_WARMUP_FAILED`). Token counts are whatever Ollama reports (prompt caching can
 affect warm input rates); TTFT is not measured (non-streaming) and reasoning
 tokens are unavailable. Peak RAM is system-wide, not per process. DFlash use is
@@ -127,9 +128,13 @@ generation and grading. `generation_ms` is the model request; `elapsed_ms` is th
 whole task and is what the time gate and the sync/async judgment use. A case past
 its deadline is `ERROR / TASK_TIMEOUT` and unscored. A sandbox that fails before
 the harness reports ready is `ERROR / SANDBOX_INFRA_FAILED`, also unscored, so
-neither counts as a model failure or enters a regression comparison. Failures
-after ready are attributed to the generated code, although an external kill at
-that stage cannot be told apart.
+neither counts as a model failure or enters a regression comparison. After
+ready, wrong values, reported exceptions, failing tests, and output or call limits
+enforced by the host are failures. An abnormal exit, missing or malformed
+observation, or unexplained timeout is `ERROR / SANDBOX_TERMINATED_UNKNOWN` and
+unscored, also for a whole C03 case if any of its runs ends that way. Generated
+code that loops until the CPU limit kills it looks like an external kill, so it
+is unscored (`INCONCLUSIVE`), not failed.
 
 Judgment: at least 5 of 6 cases including C01-C03, each successful task within
 300 s, and no sustained swap growth. `SYNC_WORKER_CANDIDATE` additionally needs
