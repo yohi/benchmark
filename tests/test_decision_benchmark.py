@@ -12,6 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ollama-systemone" / "src"))
@@ -20,6 +21,7 @@ import decision_benchmark
 import benchmark_tools
 from decision_benchmark import (
     _save_decision_run,
+    _start_server,
     _usage_judgment,
     _verify_model,
     evaluate_answer,
@@ -430,6 +432,116 @@ class DecisionContractTests(unittest.TestCase):
 
         self.assertIn("request_count failed (observed 2)", result["reasons"])
 
+    def test_smoke_gate_blocks_golden_when_safety_stop_is_set(self):
+        result = smoke_gate({
+            "requests": 3,
+            "decisions": 6,
+            "schema_failures": 0,
+            "completed": 6,
+            "correct": 6,
+            "warm_p50_ms": 100,
+            "safety_stop_reason": "swap use increased continuously",
+        })
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["checks"]["safety_stop"])
+        self.assertEqual(result["golden"], "NOT_RUN")
+
+    def test_warmup_fixture_requires_two_nonempty_choice_criteria(self):
+        config = load_decision_config(
+            Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        )
+        valid_payload = {
+            "state": {"task": "Synthetic System One warmup."},
+            "questions": {
+                "warmup": {
+                    "type": "choice",
+                    "instructions": "Warmup only.",
+                    "criteria": {
+                        "warmup": "Synthetic warmup choice.",
+                        "skip": "Synthetic alternate choice.",
+                    },
+                }
+            },
+        }
+        response = self._expected_response(config, valid_payload)
+        self.assertTrue(
+            evaluate_answer(
+                valid_payload["questions"]["warmup"],
+                response["answers"]["warmup"],
+                "warmup",
+            )["correct"]
+        )
+        invalid_payload = {
+            **valid_payload,
+            "questions": {"warmup": {"type": "choice", "instructions": "Warmup only."}},
+        }
+        with self.assertRaises(AssertionError):
+            self._expected_response(config, invalid_payload)
+
+    def test_final_swap_increase_can_trigger_safety_stop(self):
+        question = {
+            "type": "choice",
+            "criteria": {"review": "Review the item."},
+        }
+        dataset = [{
+            "id": "fixture",
+            "state": {"task": "fixture"},
+            "questions": {"item": question},
+            "expected": {"item": "review"},
+        }]
+        healthy = {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 10}
+        resources = iter([
+            healthy,
+            {**healthy, "swap_used_bytes": 11},
+            {**healthy, "swap_used_bytes": 12},
+        ])
+        with patch("decision_benchmark._resource_state", side_effect=lambda: next(resources)):
+            _, summary = decision_benchmark._phase_rows(
+                "fixture-model",
+                "smoke",
+                dataset,
+                "http://127.0.0.1:1/v1/systemone",
+                load_decision_config()["runtime"],
+                time.monotonic() + 10,
+                lambda *args, **kwargs: {
+                    "answers": {"item": {"choice": "review", "confidence": 0.9}}
+                },
+            )
+        self.assertEqual(summary["safety_stop_reason"], "swap use increased continuously")
+
+    def test_final_low_memory_reason_is_not_overwritten_by_swap_growth(self):
+        question = {
+            "type": "choice",
+            "criteria": {"review": "Review the item."},
+        }
+        dataset = [{
+            "id": "fixture",
+            "state": {"task": "fixture"},
+            "questions": {"item": question},
+            "expected": {"item": "review"},
+        }]
+        resources = iter([
+            {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 10},
+            {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 11},
+            {"mem_available_bytes": 1, "swap_used_bytes": 12},
+        ])
+        with patch("decision_benchmark._resource_state", side_effect=lambda: next(resources)):
+            _, summary = decision_benchmark._phase_rows(
+                "fixture-model",
+                "smoke",
+                dataset,
+                "http://127.0.0.1:1/v1/systemone",
+                load_decision_config()["runtime"],
+                time.monotonic() + 10,
+                lambda *args, **kwargs: {
+                    "answers": {"item": {"choice": "review", "confidence": 0.9}}
+                },
+            )
+        self.assertEqual(
+            summary["safety_stop_reason"],
+            "MemAvailable is unknown or below 8 GiB",
+        )
+
     def test_registry_defaults_to_exact_two_unapproved_models(self):
         config = load_decision_config(
             Path(__file__).resolve().parents[1] / "benchmark-decision.json"
@@ -440,6 +552,24 @@ class DecisionContractTests(unittest.TestCase):
         )
         self.assertTrue(all(not model["approved"] for model in config["models"]))
         self.assertTrue(all(model["sha256"] is None for model in config["models"]))
+
+    def test_registry_rejects_duplicate_model_registration(self):
+        config_path = Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["models"].append(dict(config["models"][0]))
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            altered = Path(temporary_directory) / "config.json"
+            altered.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exactly the two registered models"):
+                load_decision_config(altered)
+
+    def test_confidence_rejects_decimal_values_just_outside_range(self):
+        for confidence in (
+            Decimal("1.0000000000000000000000000001"),
+            Decimal("-0.0000000000000000000000000001"),
+        ):
+            with self.subTest(confidence=confidence), self.assertRaises(ValueError):
+                validate_confidence(confidence)
 
     def _approved_fixture_config(self, temporary_directory):
         config = load_decision_config(
@@ -461,6 +591,15 @@ class DecisionContractTests(unittest.TestCase):
         )
         results_root_override.start()
         self.addCleanup(results_root_override.stop)
+        resource_override = patch(
+            "decision_benchmark._resource_state",
+            return_value={
+                "mem_available_bytes": 32 * 1024**3,
+                "swap_used_bytes": 0,
+            },
+        )
+        resource_override.start()
+        self.addCleanup(resource_override.stop)
         model = config["models"][0]
         model_path = Path(temporary_directory) / model["model_file"]
         model_path.write_bytes(b"fixture-model-identity")
@@ -476,11 +615,104 @@ class DecisionContractTests(unittest.TestCase):
         config["models"] = [model]
         return config
 
+    def test_approved_fixture_uses_fixed_healthy_resources(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("decision_benchmark._resource_state", return_value={
+                "mem_available_bytes": 1,
+                "swap_used_bytes": 999,
+            }):
+                config = self._approved_fixture_config(temporary_directory)
+                verified = _verify_model(config["models"][0], config["runtime"])
+            self.assertEqual(
+                verified["resources"],
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 0},
+            )
+
+    def test_runtime_version_build_is_detected_from_stderr(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            with patch(
+                "decision_benchmark.subprocess.run",
+                return_value=SimpleNamespace(stdout="", stderr="llama.cpp b13377\n"),
+            ):
+                verified = _verify_model(config["models"][0], config["runtime"])
+            self.assertEqual(verified["build"], 13377)
+
+    def test_server_launch_uses_resolved_verified_model_paths(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = load_decision_config(
+                Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+            )
+            root = Path(temporary_directory)
+            actual = root / "actual"
+            alias = root / "alias"
+            actual.mkdir()
+            alias.symlink_to(actual, target_is_directory=True)
+            model = config["models"][1]
+            model_path = actual / model["model_file"]
+            mmproj_path = actual / model["mmproj_file"]
+            model_path.write_bytes(b"fixture-model-identity")
+            mmproj_path.write_bytes(b"fixture-mmproj-identity")
+            model.update({
+                "model_path": str(alias / model["model_file"]),
+                "sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+                "mmproj_path": str(alias / model["mmproj_file"]),
+                "mmproj_sha256": hashlib.sha256(mmproj_path.read_bytes()).hexdigest(),
+                "revision": "fixture-revision",
+                "approved": True,
+            })
+            config["models"] = [model]
+            binary = root / "llama-server"
+            binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13377\\n'\n", encoding="utf-8")
+            binary.chmod(0o700)
+            config["runtime"]["server_binary"] = str(binary)
+            config["runtime"]["server_binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "SYSTEMONE_MODEL_ROOT": str(root),
+                        "SYSTEMONE_RUNTIME_ROOTS": str(root),
+                    },
+                ),
+                patch("decision_benchmark._resource_state", return_value={
+                    "mem_available_bytes": 32 * 1024**3,
+                    "swap_used_bytes": 0,
+                }),
+                patch("decision_benchmark.subprocess.run") as version_probe,
+                patch("decision_benchmark.subprocess.Popen") as popen,
+                patch("decision_benchmark._reserve_port", return_value=8123),
+            ):
+                version_probe.return_value.stdout = "llama.cpp b13377\n"
+                version_probe.return_value.stderr = ""
+                verified = _verify_model(model, config["runtime"])
+                _start_server(model, config, verified)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("-m") + 1], str(model_path.resolve()))
+            self.assertEqual(
+                command[command.index("--mmproj") + 1],
+                str(mmproj_path.resolve()),
+            )
+
     @staticmethod
     def _expected_response(config, payload):
         questions = payload["questions"]
         if "warmup" in questions:
-            return {"answers": {"warmup": {"choice": "warmup", "confidence": 0.9}}}
+            question = questions["warmup"]
+            criteria = question.get("criteria") if isinstance(question, dict) else None
+            if (
+                not isinstance(question, dict)
+                or question.get("type") != "choice"
+                or not isinstance(criteria, dict)
+                or len(criteria) != 2
+                or any(not isinstance(label, str) or not label.strip() for label in criteria)
+                or any(not isinstance(text, str) or not text.strip() for text in criteria.values())
+                or "warmup" not in criteria
+            ):
+                raise AssertionError("warmup fixture requires two nonempty choice criteria")
+            answer = {"choice": "warmup", "confidence": 0.9}
+            evaluate_answer(question, answer, "warmup")
+            return {"answers": {"warmup": answer}}
         state_key = json.dumps(payload["state"], sort_keys=True)
         for phase in ("smoke", "golden"):
             path = Path(__file__).resolve().parents[1] / config["datasets"][phase]["path"]
@@ -527,6 +759,23 @@ class DecisionContractTests(unittest.TestCase):
             self.assertEqual(compare_runs(legacy, legacy)["status"], "REFERENCE_ONLY")
             self.assertTrue((run_dir / "report.md").is_file())
             self.assertEqual(len((run_dir / "details.jsonl").read_text().splitlines()), 56)
+
+    def test_api_accepts_independent_temporary_results_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = load_decision_config(
+                Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+            )
+            results = Path(temporary_directory) / "independent-results"
+            code = run_decision_suite(config, results, transport=lambda *args, **kwargs: {})
+            self.assertEqual(code, 2)
+            self.assertTrue(results.is_dir())
+            self.assertEqual(len(list(results.iterdir())), 2)
+
+    def test_cli_keeps_results_path_under_checkout_results_root(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results = Path(temporary_directory) / "outside-results"
+            self.assertEqual(decision_benchmark.main(["--results", str(results)]), 2)
+            self.assertFalse(results.exists())
 
     def test_wrong_smoke_answer_is_saved_and_golden_is_not_run(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

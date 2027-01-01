@@ -1369,13 +1369,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.results / args.baseline,
                 must_exist=False,
             )
-            summary_path = _validated_run_artifact(
-                path,
-                "summary.json",
-                must_exist=False,
-            )
-            if summary_path.is_file():
-                baseline, _ = _load_run(path)
+            if path.is_dir():
+                summary_path = _validated_run_artifact(
+                    path,
+                    "summary.json",
+                    must_exist=False,
+                )
+                if summary_path.is_file():
+                    baseline, _ = _load_run(path)
         except (OSError, ValueError) as exc:
             print(f"baseline path rejected: {exc}", file=sys.stderr)
             return 2

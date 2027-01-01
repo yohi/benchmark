@@ -192,6 +192,40 @@ class RunAndCompareTests(unittest.TestCase):
                     2,
                 )
 
+    def test_missing_baseline_directory_reaches_no_baseline_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            summary = {
+                "run_id": "latest",
+                "suite_id": "lfm3-structured-tools-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "metrics": {
+                    "p50_ms": 10,
+                    "p95_ms": 20,
+                    "input_tokens_per_second": None,
+                    "output_tokens_per_second": None,
+                    "prompt_processing_seconds": None,
+                    "model_load_seconds": None,
+                    "cpu": "fixture",
+                },
+                "identity": {},
+            }
+            benchmark_tools.save_run(root, "latest", summary, [])
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root),
+                patch("builtins.print") as printed,
+            ):
+                code = main(
+                    ["compare", "--results", str(root), "--baseline", "missing-baseline"]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                json.loads(printed.call_args.args[0])["status"],
+                "NO_BASELINE",
+            )
+
     def test_cli_rejects_arbitrary_manifest_path(self):
         with self.assertRaises(SystemExit) as raised:
             main(["benchmark-tools", "--manifest", "/etc/passwd"])

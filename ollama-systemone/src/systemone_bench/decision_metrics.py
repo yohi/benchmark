@@ -85,10 +85,15 @@ def validate_confidence(value: Any) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, _NUMERIC_TYPES):
         raise ValueError("confidence must be a finite number between 0 and 1")
-    confidence = float(value)
-    if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+    if isinstance(value, Decimal):
+        finite = value.is_finite()
+    elif isinstance(value, float):
+        finite = math.isfinite(value)
+    else:
+        finite = True
+    if not finite or not 0.0 <= value <= 1.0:
         raise ValueError("confidence must be a finite number between 0 and 1")
-    return confidence
+    return float(value)
 
 
 def summarize_provider(

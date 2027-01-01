@@ -259,7 +259,15 @@ def load_decision_config(path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
         raise ValueError("decision evaluation policy is fixed")
     config["policy"]["golden_min_coverage"] = float(coverage)
     models = config["models"]
-    if not isinstance(models, list) or {m.get("id") for m in models} != set(EXPECTED_MODELS):
+    if not isinstance(models, list) or len(models) != 2:
+        raise ValueError("decision config must contain exactly the two registered models")
+    model_ids = [model.get("id") for model in models if isinstance(model, dict)]
+    if (
+        len(model_ids) != 2
+        or any(not isinstance(model_id, str) for model_id in model_ids)
+        or len(set(model_ids)) != 2
+        or set(model_ids) != set(EXPECTED_MODELS)
+    ):
         raise ValueError("decision config must contain exactly the two registered models")
     for model in models:
         _require_keys(model, MODEL_FIELDS, f"model {model.get('id', 'UNKNOWN')}")
@@ -338,6 +346,7 @@ def smoke_gate(summary: dict[str, Any]) -> dict[str, Any]:
         "decision_count": summary.get("decisions") == 6,
         "schema": summary.get("schema_failures") == 0,
         "all_correct": summary.get("completed") == 6 and summary.get("correct") == 6,
+        "safety_stop": not summary.get("safety_stop_reason"),
         "warm_latency": (
             isinstance(summary.get("warm_p50_ms"), (int, float))
             and math.isfinite(summary["warm_p50_ms"])
@@ -352,6 +361,7 @@ def smoke_gate(summary: dict[str, Any]) -> dict[str, Any]:
             "completed": summary.get("completed"),
             "correct": summary.get("correct"),
         },
+        "safety_stop": summary.get("safety_stop_reason"),
         "warm_latency": summary.get("warm_p50_ms"),
     }
     reasons = [
@@ -524,16 +534,19 @@ def _verify_model(model: dict[str, Any], runtime: dict[str, Any]) -> dict[str, A
     if not os.access(binary, os.X_OK):
         raise PermissionError("approved local llama-server binary is unavailable")
     try:
-        version = subprocess.run(
+        version_result = subprocess.run(
             [str(binary), "--version"],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
             env=_offline_environment(),
-        ).stdout
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise PermissionError("llama-server version could not be verified") from exc
+    version = "\n".join(
+        output for output in (version_result.stdout, version_result.stderr) if output
+    )
     build_match = re.search(r"\bb(\d{4,})\b", version)
     if not build_match:
         raise PermissionError("llama-server build identity is unknown")
@@ -554,7 +567,14 @@ def _verify_model(model: dict[str, Any], runtime: dict[str, Any]) -> dict[str, A
         raise PermissionError("free disk capacity is insufficient")
     if available < required_bytes + runtime["minimum_mem_available_bytes"]:
         raise PermissionError("MemAvailable cannot hold the model plus the 8 GiB reserve")
-    return {"binary": str(binary), "build": build, "resources": resources, "free_disk_bytes": disk}
+    return {
+        "binary": str(binary),
+        "model_path": str(model_path),
+        "mmproj_path": str(mmproj_path) if model["mmproj_required"] else None,
+        "build": build,
+        "resources": resources,
+        "free_disk_bytes": disk,
+    }
 
 
 def _offline_environment() -> dict[str, str]:
@@ -707,7 +727,7 @@ def _start_server(
     command = [
         verified["binary"],
         "-m",
-        model["model_path"],
+        verified["model_path"],
         "--host",
         "127.0.0.1",
         "--port",
@@ -726,7 +746,7 @@ def _start_server(
         str(runtime["parallelism"]),
     ]
     if model["mmproj_required"]:
-        command.extend(["--mmproj", model["mmproj_path"]])
+        command.extend(["--mmproj", verified["mmproj_path"]])
     process = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
@@ -968,6 +988,13 @@ def _phase_rows(
     ):
         safety_stop_reason = "MemAvailable is unknown or below 8 GiB"
     swap_end = final_resources["swap_used_bytes"]
+    current_swap = swap_end
+    if previous_swap is not None and current_swap is not None and current_swap > previous_swap:
+        swap_growth_streak += 1
+        if swap_growth_streak >= 2 and safety_stop_reason is None:
+            safety_stop_reason = "swap use increased continuously"
+    else:
+        swap_growth_streak = 0
     if final_resources["mem_available_bytes"] is not None:
         minimum_mem_available = (
             final_resources["mem_available_bytes"]
@@ -1267,7 +1294,16 @@ def _run_model(
         warmup_started = time.monotonic()
         warmup_payload = {
             "state": {"task": "Synthetic System One warmup."},
-            "questions": {"warmup": {"type": "choice", "instructions": "Warmup only."}},
+            "questions": {
+                "warmup": {
+                    "type": "choice",
+                    "instructions": "Warmup only.",
+                    "criteria": {
+                        "warmup": "Synthetic warmup choice.",
+                        "skip": "Synthetic alternate choice.",
+                    },
+                }
+            },
         }
         warmup_deadline = min(smoke_deadline, warmup_started + config["runtime"]["request_timeout_seconds"])
         if transport is None:
@@ -1510,7 +1546,10 @@ def run_decision_suite(
     transport: Callable[..., dict[str, Any]] | None = None,
 ) -> int:
     config = config or load_decision_config()
-    results = benchmark_tools._validated_results_path(results)
+    results = Path(results).expanduser()
+    if results.is_symlink():
+        raise ValueError("results path must not be a symlink")
+    results = results.resolve()
     results.mkdir(parents=True, exist_ok=True)
     return max(
         _run_model(config, model, results, transport=transport)
@@ -1526,7 +1565,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config = load_decision_config()
-        return run_decision_suite(config, args.results)
+        results = benchmark_tools._validated_results_path(args.results)
+        return run_decision_suite(config, results)
     except (OSError, ValueError, PermissionError) as exc:
         print(f"decision configuration rejected: {exc}", file=sys.stderr)
         return 2
