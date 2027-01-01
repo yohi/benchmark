@@ -15,6 +15,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -55,6 +56,7 @@ EXPECTED_MODELS = {
     },
 }
 THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9]
+MAX_HEALTH_POLL_ATTEMPTS = 4500
 DATASET_IDENTITIES = {
     "smoke": (
         "ollama-systemone/datasets/smoke.jsonl",
@@ -88,6 +90,7 @@ MODEL_FIELDS = {
 RUNTIME_FIELDS = {
     "name",
     "server_binary",
+    "server_binary_sha256",
     "host",
     "port",
     "threads",
@@ -107,7 +110,69 @@ RUNTIME_FIELDS = {
 
 
 def _strict_json(text: str) -> Any:
-    return benchmark_tools.parse_strict_json(text)
+    return benchmark_tools.parse_strict_json(text, parse_float=Decimal)
+
+
+def _resolve_under_roots(
+    path: Path,
+    roots: tuple[Path, ...],
+    *,
+    expected_name: str,
+) -> Path:
+    candidate = Path(path).expanduser()
+    if (
+        not candidate.is_absolute()
+        or candidate.name != expected_name
+        or ".." in candidate.parts
+        or not roots
+    ):
+        raise PermissionError("configured file path is outside its allowed contract")
+    try:
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_file():
+            raise PermissionError("configured file is not a regular file")
+        for allowed_root in roots:
+            try:
+                root = Path(allowed_root).expanduser().resolve(strict=True)
+            except OSError:
+                continue
+            if not root.is_dir():
+                continue
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                continue
+            return resolved
+    except OSError as exc:
+        raise PermissionError("configured file path could not be validated") from exc
+    raise PermissionError("configured file path is outside its allowed roots")
+
+
+def _roots_from_environment(
+    variable: str,
+    defaults: tuple[Path, ...],
+) -> tuple[Path, ...]:
+    configured = os.environ.get(variable)
+    if configured is None:
+        return defaults
+    roots = tuple(Path(item).expanduser() for item in configured.split(os.pathsep) if item)
+    if not roots:
+        raise PermissionError(f"{variable} must contain at least one allowed root")
+    return roots
+
+
+def _model_roots() -> tuple[Path, ...]:
+    return _roots_from_environment(
+        "SYSTEMONE_MODEL_ROOT",
+        (Path.home() / ".local" / "share" / "benchmark" / "models",),
+    )
+
+
+def _runtime_roots() -> tuple[Path, ...]:
+    return _roots_from_environment(
+        "SYSTEMONE_RUNTIME_ROOTS",
+        (Path.home() / ".local" / "bin", Path("/usr/local/bin")),
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -154,6 +219,12 @@ def load_decision_config(path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
     )
     if config["runtime"]["host"] != "127.0.0.1":
         raise ValueError("decision runtime must bind to 127.0.0.1")
+    server_sha256 = config["runtime"]["server_binary_sha256"]
+    if server_sha256 is not None and (
+        not isinstance(server_sha256, str)
+        or re.fullmatch(r"[0-9a-fA-F]{64}", server_sha256) is None
+    ):
+        raise ValueError("Runtime binary SHA-256 must be 64 hexadecimal characters or null")
     if (
         config["runtime"]["parallelism"] != 1
         or config["runtime"]["threads"] < 1
@@ -171,16 +242,21 @@ def load_decision_config(path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
     }
     if any(config["runtime"][key] != value for key, value in fixed_runtime.items()):
         raise ValueError("decision deadlines and memory floor are fixed by policy")
-    if config["policy"]["golden_thresholds"] != THRESHOLDS:
+    exact_thresholds = [Decimal(str(value)) for value in THRESHOLDS]
+    if config["policy"]["golden_thresholds"] != exact_thresholds:
         raise ValueError("decision threshold grid is fixed")
+    config["policy"]["golden_thresholds"] = THRESHOLDS
+    coverage = config["policy"]["golden_min_coverage"]
     if (
         config["policy"]["smoke_required_correct"] != 6
         or config["policy"]["smoke_warm_p50_max_ms"] != 3000
-        or config["policy"]["golden_min_coverage"] != 0.85
+        or not isinstance(coverage, Decimal)
+        or coverage != Decimal("0.85")
         or config["policy"]["golden_required_accepted_errors"] != 0
         or config["policy"]["golden_max_duration_seconds"] != 1800
     ):
         raise ValueError("decision evaluation policy is fixed")
+    config["policy"]["golden_min_coverage"] = float(coverage)
     models = config["models"]
     if not isinstance(models, list) or {m.get("id") for m in models} != set(EXPECTED_MODELS):
         raise ValueError("decision config must contain exactly the two registered models")
@@ -381,22 +457,41 @@ def _worktree_dirty() -> bool | None:
 def _verify_model(model: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
     if not model["approved"]:
         raise PermissionError(f"{model['id']} is not owner-approved")
-    model_path = Path(model["model_path"])
-    if not model_path.is_absolute() or model_path.name != model["model_file"] or not model_path.is_file():
-        raise PermissionError(f"{model['id']} approved model file is missing or has the wrong name")
+    if not isinstance(model.get("model_path"), str):
+        raise PermissionError(f"{model['id']} approved model file path is not configured")
+    model_path = _resolve_under_roots(
+        Path(model["model_path"]),
+        _model_roots(),
+        expected_name=model["model_file"],
+    )
     if _sha256(model_path) != model["sha256"]:
         raise PermissionError(f"{model['id']} model SHA-256 mismatch")
     if model["mmproj_required"]:
-        mmproj_path = Path(model["mmproj_path"])
-        if not mmproj_path.is_absolute() or mmproj_path.name != model["mmproj_file"] or not mmproj_path.is_file():
-            raise PermissionError(f"{model['id']} required mmproj is missing or has the wrong name")
+        if not isinstance(model.get("mmproj_path"), str):
+            raise PermissionError(f"{model['id']} required mmproj path is not configured")
+        mmproj_path = _resolve_under_roots(
+            Path(model["mmproj_path"]),
+            _model_roots(),
+            expected_name=model["mmproj_file"],
+        )
         if _sha256(mmproj_path) != model["mmproj_sha256"]:
             raise PermissionError(f"{model['id']} mmproj SHA-256 mismatch")
     binary_value = runtime.get("server_binary")
     if not binary_value:
         raise PermissionError("llama-server binary is not configured")
-    binary = Path(binary_value)
-    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+    binary = _resolve_under_roots(
+        Path(binary_value),
+        _runtime_roots(),
+        expected_name="llama-server",
+    )
+    binary_sha256 = runtime.get("server_binary_sha256")
+    if (
+        not isinstance(binary_sha256, str)
+        or re.fullmatch(r"[0-9a-fA-F]{64}", binary_sha256) is None
+        or _sha256(binary) != binary_sha256.lower()
+    ):
+        raise PermissionError("Runtime binary SHA-256 is missing, malformed, or mismatched")
+    if not os.access(binary, os.X_OK):
         raise PermissionError("approved local llama-server binary is unavailable")
     try:
         version = subprocess.run(
@@ -424,7 +519,7 @@ def _verify_model(model: dict[str, Any], runtime: dict[str, Any]) -> dict[str, A
     disk = shutil.disk_usage(model_path.parent).free
     required_bytes = model_path.stat().st_size
     if model["mmproj_required"]:
-        required_bytes += Path(model["mmproj_path"]).stat().st_size
+        required_bytes += mmproj_path.stat().st_size
     if disk < max(2 * 1024**3, int(required_bytes * 0.05)):
         raise PermissionError("free disk capacity is insufficient")
     if available < required_bytes + runtime["minimum_mem_available_bytes"]:
@@ -563,7 +658,10 @@ def _wait_health(url: str, process: subprocess.Popen[bytes], deadline: float) ->
     resources = _resource_state()
     previous_swap = resources["swap_used_bytes"]
     swap_growth_streak = 0
-    while time.monotonic() < deadline:
+    for _ in range(MAX_HEALTH_POLL_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         if process.poll() is not None:
             raise PermissionError("owned llama-server exited during model load (possible OOM)")
         resources = _resource_state()
@@ -578,7 +676,7 @@ def _wait_health(url: str, process: subprocess.Popen[bytes], deadline: float) ->
         else:
             swap_growth_streak = 0
         previous_swap = current_swap
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(1, deadline - time.monotonic()))
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(0.1, remaining))
         try:
             connection.request("GET", path.replace("/v1/systemone", "/health"))
             response = connection.getresponse()
@@ -1286,6 +1384,7 @@ def run_decision_suite(
     transport: Callable[..., dict[str, Any]] | None = None,
 ) -> int:
     config = config or load_decision_config()
+    results = benchmark_tools._validated_results_path(results)
     results.mkdir(parents=True, exist_ok=True)
     return max(
         _run_model(config, model, results, transport=transport)

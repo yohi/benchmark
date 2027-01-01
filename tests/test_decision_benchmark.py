@@ -8,13 +8,15 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ollama-systemone" / "src"))
 
+import decision_benchmark
+import benchmark_tools
 from decision_benchmark import (
     _save_decision_run,
     _usage_judgment,
@@ -75,6 +77,174 @@ class SharedDecisionMetricsTests(unittest.TestCase):
 
 
 class DecisionContractTests(unittest.TestCase):
+    def test_resolve_under_roots_accepts_expected_file_inside_allowed_root(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "models"
+            root.mkdir()
+            model = root / "d1-2B-Q8_0.gguf"
+            model.write_bytes(b"model")
+            resolver = getattr(decision_benchmark, "_resolve_under_roots", None)
+            self.assertTrue(callable(resolver), "canonical file resolver must exist")
+            self.assertEqual(
+                resolver(model, (root,), expected_name="d1-2B-Q8_0.gguf"),
+                model.resolve(),
+            )
+
+    def test_resolve_under_roots_skips_missing_allowed_root(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "models"
+            root.mkdir()
+            model = root / "d1-2B-Q8_0.gguf"
+            model.write_bytes(b"model")
+            missing_root = Path(temporary_directory) / "not-installed"
+            resolver = getattr(decision_benchmark, "_resolve_under_roots", None)
+            self.assertTrue(callable(resolver), "canonical file resolver must exist")
+            self.assertEqual(
+                resolver(
+                    model,
+                    (missing_root, root),
+                    expected_name="d1-2B-Q8_0.gguf",
+                ),
+                model.resolve(),
+            )
+
+    def test_resolve_under_roots_rejects_path_traversal_outside_root(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "models"
+            root.mkdir()
+            outside = Path(temporary_directory) / "d1-2B-Q8_0.gguf"
+            outside.write_bytes(b"outside")
+            path = root / ".." / outside.name
+            resolver = getattr(decision_benchmark, "_resolve_under_roots", None)
+            self.assertTrue(callable(resolver), "canonical file resolver must exist")
+            with self.assertRaises(PermissionError):
+                resolver(path, (root,), expected_name=outside.name)
+
+    def test_resolve_under_roots_rejects_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "models"
+            root.mkdir()
+            outside = Path(temporary_directory) / "d1-2B-Q8_0.gguf"
+            outside.write_bytes(b"outside")
+            link = root / outside.name
+            link.symlink_to(outside)
+            resolver = getattr(decision_benchmark, "_resolve_under_roots", None)
+            self.assertTrue(callable(resolver), "canonical file resolver must exist")
+            with self.assertRaises(PermissionError):
+                resolver(link, (root,), expected_name=outside.name)
+
+    def test_resolve_under_roots_rejects_unexpected_basename(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "models"
+            root.mkdir()
+            path = root / "other.gguf"
+            path.write_bytes(b"model")
+            resolver = getattr(decision_benchmark, "_resolve_under_roots", None)
+            self.assertTrue(callable(resolver), "canonical file resolver must exist")
+            with self.assertRaises(PermissionError):
+                resolver(path, (root,), expected_name="d1-2B-Q8_0.gguf")
+
+    def test_runtime_binary_requires_matching_sha256_before_version_probe(self):
+        for digest in (None, "not-a-sha256", "0" * 64):
+            with self.subTest(digest=digest), tempfile.TemporaryDirectory() as temporary_directory:
+                config = self._approved_fixture_config(temporary_directory)
+                config["runtime"]["server_binary_sha256"] = digest
+                with (
+                    patch("decision_benchmark.subprocess.run") as version_probe,
+                    patch("decision_benchmark._resource_state", return_value={
+                        "mem_available_bytes": 32 * 1024**3,
+                        "swap_used_bytes": 0,
+                    }),
+                ):
+                    version_probe.return_value.stdout = "llama.cpp b13377\n"
+                    with self.assertRaisesRegex(PermissionError, "Runtime binary SHA-256"):
+                        _verify_model(config["models"][0], config["runtime"])
+                    version_probe.assert_not_called()
+
+    def test_health_check_stops_at_fixed_poll_attempt_limit(self):
+        limit = getattr(decision_benchmark, "MAX_HEALTH_POLL_ATTEMPTS", None)
+        self.assertEqual(limit, 4500, "health polling must have a fixed maximum")
+        attempts = 0
+
+        class UnhealthyConnection:
+            def request(self, method, path):
+                raise OSError("fixture endpoint is not ready")
+
+            def close(self):
+                pass
+
+        def new_connection(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return UnhealthyConnection()
+
+        def monotonic():
+            return 10001 if attempts >= 4 else 0
+
+        process = type("RunningProcess", (), {"poll": lambda self: None})()
+        with (
+            patch.object(decision_benchmark.http.client, "HTTPConnection", side_effect=new_connection),
+            patch.object(decision_benchmark, "_resource_state", return_value={
+                "mem_available_bytes": 32 * 1024**3,
+                "swap_used_bytes": 0,
+            }),
+            patch.object(decision_benchmark.time, "monotonic", side_effect=monotonic),
+            patch.object(decision_benchmark.time, "sleep"),
+            patch.object(decision_benchmark, "MAX_HEALTH_POLL_ATTEMPTS", 3, create=True),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "health check timed out"):
+                decision_benchmark._wait_health(
+                    "http://127.0.0.1:12345/v1/systemone",
+                    process,
+                    deadline=10000,
+                )
+        self.assertEqual(attempts, 3)
+
+    def test_cli_rejects_results_paths_outside_root_and_symlink_escapes(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "repo" / "results"
+            outside = Path(temporary_directory) / "outside"
+            output = io.StringIO()
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root, create=True),
+                redirect_stdout(output),
+                redirect_stderr(output),
+            ):
+                code = benchmark_main(
+                    ["benchmark-decision", "--results", str(outside)]
+                )
+            self.assertEqual(code, 2)
+            self.assertFalse(outside.exists(), "CLI must reject an external results path before creating it")
+
+            root.mkdir(parents=True)
+            outside.mkdir()
+            escape = root / "escape"
+            escape.symlink_to(outside, target_is_directory=True)
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root, create=True),
+                redirect_stdout(output),
+                redirect_stderr(output),
+            ):
+                code = benchmark_main(
+                    ["benchmark-decision", "--results", str(escape / "runs")]
+                )
+            self.assertEqual(code, 2)
+            self.assertFalse((outside / "runs").exists(), "CLI must reject a symlink escape before writing")
+
+    def test_policy_coverage_rejects_decimal_value_rounded_to_085(self):
+        config_path = Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        config = load_decision_config(config_path)
+        self.assertEqual(config["policy"]["golden_min_coverage"], 0.85)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            altered = Path(temporary_directory) / "config.json"
+            text = config_path.read_text(encoding="utf-8").replace(
+                '"golden_min_coverage": 0.85',
+                '"golden_min_coverage": 0.8500000000000000000000000001',
+            )
+            altered.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "policy"):
+                load_decision_config(altered)
+
     def test_confidence_rejects_non_finite_and_out_of_range_values(self):
         for confidence in (float("nan"), float("inf"), -0.01, 1.01, True):
             with self.subTest(confidence=confidence), self.assertRaises(ValueError):
@@ -129,6 +299,22 @@ class DecisionContractTests(unittest.TestCase):
         config = load_decision_config(
             Path(__file__).resolve().parents[1] / "benchmark-decision.json"
         )
+        root_override = patch.dict(
+            os.environ,
+            {
+                "SYSTEMONE_MODEL_ROOT": temporary_directory,
+                "SYSTEMONE_RUNTIME_ROOTS": temporary_directory,
+            },
+        )
+        root_override.start()
+        self.addCleanup(root_override.stop)
+        results_root_override = patch.object(
+            benchmark_tools,
+            "RESULTS_ROOT",
+            Path(temporary_directory),
+        )
+        results_root_override.start()
+        self.addCleanup(results_root_override.stop)
         model = config["models"][0]
         model_path = Path(temporary_directory) / model["model_file"]
         model_path.write_bytes(b"fixture-model-identity")
@@ -140,6 +326,7 @@ class DecisionContractTests(unittest.TestCase):
         binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13377\\n'\n", encoding="utf-8")
         binary.chmod(0o700)
         config["runtime"]["server_binary"] = str(binary)
+        config["runtime"]["server_binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
         config["models"] = [model]
         return config
 
@@ -357,7 +544,10 @@ class DecisionContractTests(unittest.TestCase):
             results = Path(temporary_directory) / "results"
             def forbidden_transport(*args, **kwargs):
                 raise AssertionError("unapproved model must not infer")
-            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+            with (
+                patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}),
+                patch.object(benchmark_tools, "RESULTS_ROOT", Path(temporary_directory)),
+            ):
                 code = run_decision_suite(config, results, transport=forbidden_transport)
             self.assertEqual(code, 2)
             summaries = [
@@ -382,6 +572,9 @@ class DecisionContractTests(unittest.TestCase):
             binary = Path(config["runtime"]["server_binary"])
             binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13300\\n'\n", encoding="utf-8")
             binary.chmod(0o700)
+            config["runtime"]["server_binary_sha256"] = hashlib.sha256(
+                binary.read_bytes()
+            ).hexdigest()
             results = Path(temporary_directory) / "results"
 
             def forbidden_transport(*args, **kwargs):
@@ -534,7 +727,10 @@ class DecisionContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             results = Path(temporary_directory) / "results"
             output = io.StringIO()
-            with redirect_stdout(output):
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", Path(temporary_directory)),
+                redirect_stdout(output),
+            ):
                 code = benchmark_main(
                     ["benchmark-decision", "--results", str(results)]
                 )
@@ -549,6 +745,7 @@ class DecisionContractTests(unittest.TestCase):
     def test_common_benchmark_continues_decision_after_tools_block(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", Path(temporary_directory)),
                 patch("benchmark_tools._run_suite", return_value=2) as tools_run,
                 patch("decision_benchmark.run_decision_suite", return_value=0) as decision_run,
             ):

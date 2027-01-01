@@ -18,6 +18,7 @@
   "runtime": {
     "name": "llama.cpp",
     "server_binary": null,
+    "server_binary_sha256": null,
     "host": "127.0.0.1",
     "port": 0,
     "threads": 16,

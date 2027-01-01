@@ -20,10 +20,11 @@ import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 MANIFEST = Path(__file__).with_name("benchmark-tools.json")
+RESULTS_ROOT = Path(__file__).resolve().parent / "results"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 ALLOWED_TOOLS = {"get_ticket", "add"}
 MANIFEST_KEYS = {"schema_version", "suite_id", "model", "runtime", "policy", "cases", "output_dir"}
@@ -75,16 +76,34 @@ def _parse_finite_float(value: str) -> float:
     return number
 
 
-def parse_strict_json(text: str) -> Any:
+def parse_strict_json(
+    text: str,
+    *,
+    parse_float: Callable[[str], Any] = _parse_finite_float,
+) -> Any:
     try:
         return json.loads(
             text,
             object_pairs_hook=_pairs_no_duplicates,
             parse_constant=_reject_constant,
-            parse_float=_parse_finite_float,
+            parse_float=parse_float,
         )
     except (json.JSONDecodeError, TypeError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _validated_results_path(path: Path) -> Path:
+    root = Path(RESULTS_ROOT)
+    candidate = Path(path).expanduser()
+    if root.is_symlink():
+        raise ValueError("results root must not be a symlink")
+    try:
+        resolved_root = root.resolve()
+        resolved_path = candidate.resolve()
+        resolved_path.relative_to(resolved_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError("results path must remain under the checkout results root") from exc
+    return resolved_path
 
 
 def _canonical_hash(value: Any) -> str:
@@ -1219,6 +1238,11 @@ def main(argv: list[str] | None = None) -> int:
         import unittest
         suite = unittest.defaultTestLoader.discover("tests")
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    try:
+        args.results = _validated_results_path(args.results)
+    except (OSError, ValueError) as exc:
+        print(f"results path rejected: {exc}", file=sys.stderr)
+        return 2
     if args.command in {"benchmark", "benchmark-tools", "benchmark-decision"}:
         status = 0
         if args.command in {"benchmark", "benchmark-tools"}:
