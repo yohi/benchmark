@@ -3,11 +3,14 @@ import json
 import os
 import socket
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 from benchmark_tools import (
+    _DeadlineHTTPConnection,
     OllamaClient,
     _ollama_case,
     _run_suite,
@@ -239,6 +242,9 @@ class RunAndCompareTests(unittest.TestCase):
             def getheader(self, name, default=None):
                 return "11" if name == "Content-Length" else default
 
+            def close(self):
+                pass
+
         class Connection:
             def __init__(self, host, port, deadline):
                 self.sock = Socket()
@@ -255,6 +261,9 @@ class RunAndCompareTests(unittest.TestCase):
                 pass
 
             def abort(self):
+                pass
+
+            def close_deadline_socket(self):
                 pass
 
         client = OllamaClient("http://127.0.0.1:11434", 5)
@@ -334,6 +343,9 @@ class RunAndCompareTests(unittest.TestCase):
                     def getheader(self, name, default=None):
                         return default
 
+                    def close(self):
+                        pass
+
                     def read1(self, size):
                         if blocked_phase == "body":
                             raise socket.timeout("body delayed")
@@ -370,6 +382,9 @@ class RunAndCompareTests(unittest.TestCase):
                     def abort(self):
                         pass
 
+                    def close_deadline_socket(self):
+                        pass
+
                 with (
                     patch("benchmark_tools._DeadlineHTTPConnection", Connection),
                     patch("benchmark_tools.time.monotonic", return_value=10.0),
@@ -396,6 +411,9 @@ class RunAndCompareTests(unittest.TestCase):
             def getheader(self, name, default=None):
                 return "20" if name == "Content-Length" else default
 
+            def close(self):
+                pass
+
             def read1(self, size):
                 return next(self.chunks)
 
@@ -416,11 +434,68 @@ class RunAndCompareTests(unittest.TestCase):
             def abort(self):
                 pass
 
+            def close_deadline_socket(self):
+                pass
+
         with (
             patch("benchmark_tools._DeadlineHTTPConnection", Connection),
             self.assertRaisesRegex(RuntimeError, "incomplete"),
         ):
             OllamaClient("http://127.0.0.1:11434", 5).request("/api/version")
+
+    def test_connection_close_body_wait_is_cancelled_at_absolute_deadline(self):
+        def run_response(*, delayed):
+            client_socket, server_socket = socket.socketpair()
+            deadline = time.monotonic() + (0.25 if delayed else 1.0)
+            server_errors = []
+            deadline_sockets = []
+
+            class SocketPairConnection(_DeadlineHTTPConnection):
+                def __init__(self, host, port, *, deadline):
+                    super().__init__(host, port, deadline=deadline)
+                    self.sock = client_socket
+                    self._deadline_socket = client_socket.dup()
+                    deadline_sockets.append(self._deadline_socket)
+
+            def serve():
+                try:
+                    server_socket.recv(4096)
+                    if delayed:
+                        time.sleep(0.1)
+                    server_socket.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Connection: close\r\n"
+                        b"Content-Length: 11\r\n\r\n"
+                    )
+                    if delayed:
+                        time.sleep(0.4)
+                    server_socket.sendall(b'{"ok":true}')
+                except OSError as exc:
+                    server_errors.append(exc)
+                finally:
+                    server_socket.close()
+
+            server_thread = threading.Thread(target=serve, daemon=True)
+            server_thread.start()
+            client = OllamaClient("http://127.0.0.1:11434", timeout=1)
+            try:
+                with patch("benchmark_tools._DeadlineHTTPConnection", SocketPairConnection):
+                    if delayed:
+                        started = time.monotonic()
+                        with self.assertRaises(TimeoutError):
+                            client.request("/api/version", deadline=deadline)
+                        result = time.monotonic() - started
+                    else:
+                        result = client.request("/api/version", deadline=deadline)
+            finally:
+                server_thread.join(timeout=1)
+                client_socket.close()
+            self.assertTrue(deadline_sockets)
+            self.assertTrue(all(sock.fileno() == -1 for sock in deadline_sockets))
+            return result
+
+        self.assertEqual(run_response(delayed=False), {"ok": True})
+        self.assertLess(run_response(delayed=True), 0.32)
 
     def test_blocked_run_is_saved_as_not_run_and_report_can_be_rebuilt(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:

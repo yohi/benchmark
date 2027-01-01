@@ -232,6 +232,7 @@ def mock_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def __init__(self, host: str, port: int, *, deadline: float):
         self.deadline = deadline
+        self._deadline_socket: socket.socket | None = None
         super().__init__(host, port, timeout=self._remaining())
 
     def _remaining(self) -> float:
@@ -243,6 +244,7 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def connect(self) -> None:
         self.timeout = self._remaining()
         super().connect()
+        self._deadline_socket = self.sock.dup()
         self._set_socket_timeout()
 
     def send(self, data: Any) -> None:
@@ -254,11 +256,16 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
             self.sock.settimeout(self._remaining())
 
     def abort(self) -> None:
-        if self.sock is not None:
+        if self._deadline_socket is not None:
             try:
-                self.sock.shutdown(socket.SHUT_RDWR)
+                self._deadline_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def close_deadline_socket(self) -> None:
+        if self._deadline_socket is not None:
+            self._deadline_socket.close()
+            self._deadline_socket = None
 
 
 class OllamaClient:
@@ -295,6 +302,7 @@ class OllamaClient:
         )
         deadline_timer.daemon = True
         deadline_timer.start()
+        response = None
         try:
             connection.request(
                 "GET" if data is None else "POST",
@@ -353,7 +361,14 @@ class OllamaClient:
             raise RuntimeError(f"Ollama request failed: {exc}") from exc
         finally:
             deadline_timer.cancel()
-            connection.close()
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                try:
+                    connection.close()
+                finally:
+                    connection.close_deadline_socket()
         if not isinstance(body, dict):
             raise RuntimeError("Ollama returned a non-object response")
         return body
