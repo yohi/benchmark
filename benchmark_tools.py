@@ -684,6 +684,28 @@ def _identity_has_unknown(value: Any) -> bool:
     return False
 
 
+def _retrieval_model_identity_is_complete(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    common = {"model_id", "runtime", "runtime_version", "backend"}
+    runtime = value.get("runtime")
+    if not isinstance(runtime, str):
+        return False
+    runtime_fields = {
+        "onnxruntime": {"sha256", "tokenizer_sha256", "threads", "max_length"},
+        "transformers": {"sha256", "tokenizer_sha256", "threads", "max_length"},
+        "ollama": {
+            "tag", "digest", "query_prefix_sha256", "document_prefix_sha256",
+            "normalize_embeddings", "expected_dimensions",
+        },
+    }.get(runtime)
+    required = common | runtime_fields if runtime_fields is not None else set()
+    return bool(required) and all(
+        key in value and not _identity_has_unknown(value[key])
+        for key in required
+    )
+
+
 def _run_is_comparable(run: dict[str, Any]) -> bool:
     if run.get("execution_status") != "SUCCESS":
         return False
@@ -695,7 +717,32 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
     if any(type(value) is not int for value in (passed, failed, not_run)):
         return False
     decision_suite = run.get("suite_id") == "systemone-decision-v1"
-    if decision_suite:
+    retrieval_suite = run.get("suite_id") == "nexus-retrieval-v1"
+    if retrieval_suite:
+        sub_suites = run.get("sub_suites")
+        if (
+            run.get("measurement_source") != "runtime"
+            or not_run != 0
+            or not isinstance(sub_suites, dict)
+            or set(sub_suites) != {"reranking", "embedding"}
+            or any(
+                not isinstance(suite, dict)
+                or suite.get("execution_status") != "SUCCESS"
+                or not isinstance(suite.get("models"), dict)
+                or not suite["models"]
+                or any(
+                    not isinstance(model, dict)
+                    or model.get("execution_status") != "SUCCESS"
+                    or model.get("completed_cases") != 30
+                    or model.get("failed_cases") != 0
+                    or model.get("not_run_cases") != 0
+                    for model in suite["models"].values()
+                )
+                for suite in sub_suites.values()
+            )
+        ):
+            return False
+    elif decision_suite:
         if (
             passed + failed + not_run != 56
             or not_run != 0
@@ -717,7 +764,7 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
     identity = run.get("comparison_identity")
     if not isinstance(identity, dict):
         return False
-    if decision_suite and identity.get("measurement_source") != "runtime":
+    if (decision_suite or retrieval_suite) and identity.get("measurement_source") != "runtime":
         return False
     required = ("dataset_hash", "policy_hash", "runtime", "backend", "host", "conditions")
     if any(key not in identity or _identity_has_unknown(identity[key]) for key in required):
@@ -728,6 +775,21 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
     if runtime_version is None or _identity_has_unknown(runtime_version):
         return False
     model = identity.get("model_identity")
+    if retrieval_suite:
+        expected_model_ids = {
+            f"{suite_name}/{model_id}"
+            for suite_name, suite in run["sub_suites"].items()
+            for model_id in suite["models"]
+        }
+        return (
+            isinstance(model, dict)
+            and set(model) == expected_model_ids
+            and all(
+                _retrieval_model_identity_is_complete(value)
+                for value in model.values()
+            )
+            and identity["backend"] != "UNKNOWN"
+        )
     model_keys = (
         ("model_id", "revision", "quantization", "sha256")
         if decision_suite
@@ -991,8 +1053,10 @@ def record_blocked_run(
 def compare_runs(latest: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
     if baseline is None:
         return {"status": "NO_BASELINE", "performance_regression_judged": False}
-    left = dict(latest.get("comparison_identity", {}))
-    right = dict(baseline.get("comparison_identity", {}))
+    latest_identity = latest.get("comparison_identity")
+    baseline_identity = baseline.get("comparison_identity")
+    left = dict(latest_identity) if isinstance(latest_identity, dict) else {}
+    right = dict(baseline_identity) if isinstance(baseline_identity, dict) else {}
     left.setdefault("suite_id", latest.get("suite_id"))
     right.setdefault("suite_id", baseline.get("suite_id"))
     if left.get("runtime_version") is None:

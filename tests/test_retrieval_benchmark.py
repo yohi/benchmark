@@ -1,6 +1,10 @@
+import io
 import json
+import sys
 import tempfile
+import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -149,6 +153,32 @@ class RetrievalContractTests(unittest.TestCase):
             ),
             "INCONCLUSIVE",
         )
+        self.assertEqual(
+            retrieval_benchmark.evaluate_embedding_gate(
+                {"hit_at_20": 0.49, "corpus_hash": "same"},
+                {"hit_at_20": 0.5, "corpus_hash": "same"},
+            ),
+            "FAIL",
+        )
+        for current_result, baseline_result in (
+            ({"corpus_hash": "same"}, {"hit_at_20": 0.5, "corpus_hash": "same"}),
+            ({"hit_at_20": 0.5, "corpus_hash": "same"}, None),
+            ({"hit_at_20": 0.5, "corpus_hash": "same"}, {"corpus_hash": "same"}),
+            ({"hit_at_20": 0.5}, {"hit_at_20": 0.5}),
+            (
+                {"metrics": None, "corpus_hash": "same"},
+                {"metrics": {"hit_at_20": 0.5}, "corpus_hash": "same"},
+            ),
+            (
+                {"hit_at_20": float("nan"), "corpus_hash": "same"},
+                {"hit_at_20": 0.5, "corpus_hash": "same"},
+            ),
+        ):
+            with self.subTest(current=current_result, baseline=baseline_result):
+                self.assertEqual(
+                    retrieval_benchmark.evaluate_embedding_gate(current_result, baseline_result),
+                    "INCONCLUSIVE",
+                )
 
     def test_reranker_fixture_completes_warmup_cases_and_reports_metrics(self):
         cases = [
@@ -183,6 +213,369 @@ class RetrievalContractTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["hit_at_5"], 1.0)
         self.assertEqual(len(calls), 31)
         self.assertEqual(result["measurement_source"], "fixture")
+
+    def test_reranker_warmup_over_case_deadline_blocks_all_cases(self):
+        cases = [
+            {"id": f"Q{i:02}", "path": f"src/{i}.py", "anchor": f"anchor-{i}"}
+            for i in range(30)
+        ]
+        workload = [
+            {
+                "case": case,
+                "query": f"query-{index}",
+                "candidates": [{"file": case["path"], "content": case["anchor"]}],
+            }
+            for index, case in enumerate(cases)
+        ]
+        now = [0.0]
+        calls = []
+
+        def infer(query, candidates, deadline):
+            calls.append(query)
+            now[0] += 121
+            return [0.8]
+
+        result = retrieval_benchmark.run_reranker_model(
+            "fixture-reranker",
+            cases,
+            workload,
+            infer,
+            case_timeout_seconds=120,
+            suite_timeout_seconds=1800,
+            clock=lambda: now[0],
+        )
+
+        self.assertEqual(result["execution_status"], "BLOCKED")
+        self.assertEqual(result["completed_cases"], 0)
+        self.assertEqual(result["not_run_cases"], 30)
+        self.assertEqual(len(calls), 1)
+
+    def test_reranker_case_over_120_seconds_is_not_successful(self):
+        cases = [
+            {"id": f"Q{i:02}", "path": f"src/{i}.py", "anchor": f"anchor-{i}"}
+            for i in range(30)
+        ]
+        workload = [
+            {
+                "case": case,
+                "query": f"query-{index}",
+                "candidates": [{"file": case["path"], "content": case["anchor"]}],
+            }
+            for index, case in enumerate(cases)
+        ]
+        now = [0.0]
+        calls = []
+
+        def infer(query, candidates, deadline):
+            calls.append(query)
+            if len(calls) == 2:
+                now[0] += 121
+            return [0.8]
+
+        result = retrieval_benchmark.run_reranker_model(
+            "fixture-reranker",
+            cases,
+            workload,
+            infer,
+            case_timeout_seconds=120,
+            suite_timeout_seconds=1800,
+            clock=lambda: now[0],
+        )
+
+        self.assertEqual(result["details"][0]["execution_status"], "ERROR")
+        self.assertEqual(result["details"][0]["failure_code"], "TIMEOUT")
+        self.assertEqual(result["completed_cases"], 29)
+        self.assertEqual(result["failed_cases"], 1)
+        self.assertEqual(len(calls), 31)
+
+    def test_reranking_models_share_one_suite_deadline(self):
+        config = retrieval_benchmark.load_registry()
+        config["models"] = [
+            {
+                "id": "bge-v2-m3-onnx-fp32",
+                "approved": True,
+                "runtime": "onnxruntime",
+                "model_id": "BAAI/bge-reranker-v2-m3",
+                "revision": "rev-a",
+                "sha256": "a" * 64,
+                "tokenizer_sha256": "b" * 64,
+                "backend": "CPUExecutionProvider",
+                "quantization": "FP32",
+            },
+            {
+                "id": "student-v2",
+                "approved": True,
+                "runtime": "transformers",
+                "model_id": "yohi/nexus-student-v2",
+                "revision": "rev-b",
+                "sha256": "c" * 64,
+                "tokenizer_sha256": "d" * 64,
+                "backend": "CPU",
+                "quantization": "UNKNOWN",
+            },
+        ]
+        now = [0.0]
+        built = []
+        ran = []
+        cases = [{"id": f"Q{i:02}"} for i in range(30)]
+
+        def run_model(model_id, *args, **kwargs):
+            ran.append(model_id)
+            now[0] = 1800.0
+            return {
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "completed_cases": 30,
+                "failed_cases": 0,
+                "not_run_cases": 0,
+                "metrics": {"mrr": 1.0, "ndcg_at_5": 1.0, "hit_at_5": 1.0, "p95_ms": 1.0},
+                "measurement_source": "runtime",
+                "details": [],
+            }
+
+        with (
+            patch.dict("os.environ", {"NEXUS_RETRIEVAL_REPO": "/synthetic/nexus"}),
+            patch.object(retrieval_benchmark, "_fixed_assets_status", return_value=None),
+            patch.object(
+                retrieval_benchmark,
+                "load_fixed_workload",
+                return_value=(cases, [{"case": case, "query": "q", "candidates": []} for case in cases]),
+            ),
+            patch.object(retrieval_benchmark, "_resource_guard", return_value=lambda: None),
+            patch.object(retrieval_benchmark.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(
+                retrieval_benchmark,
+                "build_reranker_adapter",
+                side_effect=lambda model, **kwargs: built.append(model["id"]) or (lambda *args: [1.0]),
+            ),
+            patch.object(retrieval_benchmark, "run_reranker_model", side_effect=run_model),
+        ):
+            result = retrieval_benchmark.run_reranking(config)
+
+        self.assertEqual(built, ["bge-v2-m3-onnx-fp32"])
+        self.assertEqual(ran, ["bge-v2-m3-onnx-fp32"])
+        self.assertEqual(
+            result["models"]["student-v2"]["execution_status"],
+            "BLOCKED",
+        )
+        self.assertEqual(
+            result["models"]["student-v2"]["not_run_cases"],
+            30,
+            result["models"]["student-v2"],
+        )
+
+    def test_resource_stop_preserves_partial_results_and_stops_all_later_work(self):
+        config = retrieval_benchmark.load_registry()
+        config["models"] = [
+            {
+                "id": "bge-v2-m3-onnx-fp32",
+                "approved": True,
+                "runtime": "onnxruntime",
+                "model_id": "BAAI/bge-reranker-v2-m3",
+                "revision": "rev-a",
+                "sha256": "a" * 64,
+                "tokenizer_sha256": "b" * 64,
+                "backend": "CPUExecutionProvider",
+                "quantization": "FP32",
+            },
+            {
+                "id": "student-v2",
+                "approved": True,
+                "runtime": "transformers",
+                "model_id": "yohi/nexus-student-v2",
+                "revision": "rev-b",
+                "sha256": "c" * 64,
+                "tokenizer_sha256": "d" * 64,
+                "backend": "CPU",
+                "quantization": "UNKNOWN",
+            },
+            {
+                "id": "bge-m3",
+                "approved": True,
+                "runtime": "ollama",
+                "model_id": "bge-m3",
+                "tag": "bge-m3",
+                "digest": "sha256:" + "e" * 64,
+                "backend": "CPU",
+                "quantization": "UNKNOWN",
+                "query_prefix": "",
+                "document_prefix": "",
+                "normalize_embeddings": True,
+                "expected_dimensions": None,
+            },
+        ]
+        cases = [
+            {"id": f"Q{i:02}", "path": f"src/{i}.py", "anchor": f"anchor-{i}"}
+            for i in range(30)
+        ]
+        workload = [
+            {
+                "case": case,
+                "query": f"query-{index}",
+                "candidates": [{"file": case["path"], "content": case["anchor"]}],
+            }
+            for index, case in enumerate(cases)
+        ]
+        builds = []
+        safe_host = {
+            "host": "synthetic",
+            "platform": "linux",
+            "cpu": "synthetic-cpu",
+            "mem_available_bytes": 9 * 1024**3,
+            "swap_free_bytes": 1024**3,
+        }
+        low_memory_host = {
+            **safe_host,
+            "mem_available_bytes": 7 * 1024**3,
+        }
+
+        original_run_reranking = retrieval_benchmark.run_reranking
+
+        def run_reranking_for_suite(registry):
+            return original_run_reranking(registry)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"NEXUS_RETRIEVAL_REPO": "/synthetic/nexus"}),
+            patch.object(retrieval_benchmark, "_fixed_assets_status", return_value=None),
+            patch.object(
+                retrieval_benchmark,
+                "load_fixed_workload",
+                return_value=(cases, workload),
+            ),
+            patch.object(
+                retrieval_benchmark.benchmark_tools,
+                "_read_host",
+                side_effect=[
+                    safe_host, safe_host, safe_host, safe_host, safe_host,
+                    low_memory_host, safe_host,
+                ],
+            ),
+            patch.object(
+                retrieval_benchmark,
+                "build_reranker_adapter",
+                side_effect=lambda model, **kwargs: (
+                    builds.append(model["id"])
+                    or (lambda query, candidates, deadline: [0.8] * len(candidates))
+                ),
+            ),
+            patch.object(
+                retrieval_benchmark,
+                "run_reranking",
+                side_effect=run_reranking_for_suite,
+            ),
+            patch.object(
+                retrieval_benchmark,
+                "run_embedding",
+                return_value={
+                    "execution_status": "BLOCKED",
+                    "evaluation_status": "NOT_EVALUATED",
+                    "completed_cases": 0,
+                    "failed_cases": 0,
+                    "not_run_cases": 30,
+                    "models": {},
+                },
+            ) as embedding,
+        ):
+            summary = retrieval_benchmark.run_retrieval_suite(
+                Path(directory) / "results",
+                config=config,
+            )
+
+        reranking = summary["sub_suites"]["reranking"]
+        stopped_model = reranking["models"]["bge-v2-m3-onnx-fp32"]
+        later_model = reranking["models"]["student-v2"]
+        self.assertEqual(stopped_model["completed_cases"], 1)
+        self.assertEqual(stopped_model["not_run_cases"], 29)
+        self.assertEqual(stopped_model["details"][0]["execution_status"], "SUCCESS")
+        self.assertEqual(later_model["not_run_cases"], 30)
+        self.assertEqual(builds, ["bge-v2-m3-onnx-fp32"])
+        embedding.assert_not_called()
+        self.assertEqual(summary["sub_suites"]["embedding"]["execution_status"], "BLOCKED")
+        self.assertEqual(summary["sub_suites"]["embedding"]["not_run_cases"], 30)
+        self.assertIn(
+            "MemAvailable fell below",
+            summary["sub_suites"]["embedding"]["reason"],
+        )
+
+    def test_embedding_model_resource_stop_keeps_completed_case_and_marks_rest_unrun(self):
+        cases = [
+            {"id": f"Q{i:02}", "path": f"src/{i}.py", "anchor": f"anchor-{i}", "query": f"q{i}"}
+            for i in range(30)
+        ]
+        chunks = [
+            {
+                "id": f"chunk-{index}",
+                "path": case["path"],
+                "content": case["anchor"],
+            }
+            for index, case in enumerate(cases)
+        ]
+        checks = [0]
+
+        def resource_check():
+            checks[0] += 1
+            if checks[0] == 62:
+                raise retrieval_benchmark.ResourceGuardStop(
+                    "Swap use increased continuously"
+                )
+
+        def embed_texts(texts, deadline):
+            vectors = []
+            for text in texts:
+                index = (
+                    int(text[1:])
+                    if text.startswith("q")
+                    else int(text.rsplit("-", 1)[1])
+                )
+                vector = [0.0] * 30
+                vector[index] = 1.0
+                vectors.append(vector)
+            return vectors
+
+        result = retrieval_benchmark.run_embedding_model(
+            {
+                "id": "bge-m3",
+                "query_prefix": "",
+                "document_prefix": "",
+                "normalize_embeddings": True,
+            },
+            cases,
+            {"chunks": chunks, "manifest_sha256": "f" * 64},
+            embed_texts,
+            request_timeout_seconds=120,
+            model_timeout_seconds=3600,
+            resource_check=resource_check,
+        )
+
+        self.assertEqual(result["execution_status"], "BLOCKED")
+        self.assertEqual(result["completed_cases"], 1)
+        self.assertEqual(result["not_run_cases"], 29)
+        self.assertEqual(result["details"][0]["execution_status"], "SUCCESS")
+        self.assertEqual(
+            result["resource_stop_reason"],
+            "Swap use increased continuously",
+        )
+
+    def test_resource_guard_blocks_after_two_consecutive_swap_drops(self):
+        host = {
+            "mem_available_bytes": 9 * 1024**3,
+            "swap_free_bytes": 1024**3,
+        }
+        host_after_first_drop = {**host, "swap_free_bytes": 900 * 1024**2}
+        host_after_second_drop = {**host, "swap_free_bytes": 800 * 1024**2}
+        with patch.object(
+            retrieval_benchmark.benchmark_tools,
+            "_read_host",
+            side_effect=[host, host_after_first_drop, host_after_second_drop],
+        ):
+            guard = retrieval_benchmark._resource_guard()
+            guard()
+            with self.assertRaisesRegex(
+                retrieval_benchmark.ResourceGuardStop,
+                "Swap use increased continuously",
+            ):
+                guard()
 
     def test_student_adapter_checks_deadline_and_exposes_deadline_aware_inference(self):
         model = {
@@ -251,6 +644,26 @@ class RetrievalContractTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["top_k_definition"], "exact cosine ranking prefix")
         self.assertEqual(result["recovered_case_ids"], [case["id"] for case in cases])
         self.assertEqual(result["measurement_source"], "fixture")
+        self.assertEqual(
+            retrieval_benchmark.evaluate_embedding_gate(
+                result,
+                {
+                    "metrics": {"hit_at_20": 1.0},
+                    "corpus_hash": corpus["manifest_sha256"],
+                },
+            ),
+            "PASS",
+        )
+        self.assertEqual(
+            retrieval_benchmark.evaluate_embedding_gate(
+                {"metrics": {"hit_at_20": 0.4}, "corpus_hash": corpus["manifest_sha256"]},
+                {
+                    "metrics": {"hit_at_20": 0.5},
+                    "corpus_hash": corpus["manifest_sha256"],
+                },
+            ),
+            "FAIL",
+        )
 
     def test_embedding_vector_validation_rejects_count_dimension_nan_and_zero_norm(self):
         valid = retrieval_benchmark.validate_vectors([[3, 4]], 1, normalize=True)
@@ -307,6 +720,139 @@ class RetrievalContractTests(unittest.TestCase):
         for output, count in (([[0.1]], 2), ([[0.1, 0.2]], 1), ([[float("nan")]], 1)):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 retrieval_benchmark.normalize_onnx_scores(output, count)
+
+    def test_onnx_adapter_scores_each_candidate_with_batch_size_one(self):
+        session_runs = []
+        tokenized_pairs = []
+
+        class FakeTokenizer:
+            @staticmethod
+            def from_pretrained(*args, **kwargs):
+                return FakeTokenizer()
+
+            def __call__(self, queries, texts, **kwargs):
+                tokenized_pairs.extend(zip(queries, texts))
+                rows = [[index + 1 for index in range(len(text))] for text in texts]
+                if kwargs.get("truncation"):
+                    rows = [row[:kwargs["max_length"]] for row in rows]
+                return {
+                    "input_ids": rows,
+                    "attention_mask": [[1] * len(row) for row in rows],
+                }
+
+        class FakeInput:
+            def __init__(self, name):
+                self.name = name
+                self.type = "tensor(int64)"
+
+        class FakeOutput:
+            name = "logits"
+            shape = [None, 1]
+
+        class FakeTensor:
+            def __init__(self, value):
+                self.value = value
+
+            def tolist(self):
+                return self.value
+
+        class FakeSession:
+            def get_providers(self):
+                return ["CPUExecutionProvider"]
+
+            def get_inputs(self):
+                return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+            def run(self, output_names, feeds):
+                session_runs.append(feeds)
+                scores = [0.1, 0.2, 0.3]
+                if len(feeds["input_ids"]) == 1:
+                    rows = [[scores[len(session_runs) - 1]]]
+                else:
+                    rows = [[score] for score in scores[: len(feeds["input_ids"])]]
+                return [FakeTensor(rows)]
+
+        session = FakeSession()
+        numpy_module = types.ModuleType("numpy")
+        numpy_module.int64 = "int64"
+        numpy_module.int32 = "int32"
+        numpy_module.asarray = lambda value, dtype=None: value
+        ort_module = types.ModuleType("onnxruntime")
+        ort_module.SessionOptions = type("SessionOptions", (), {})
+        ort_module.ExecutionMode = types.SimpleNamespace(ORT_SEQUENTIAL="sequential")
+        ort_module.InferenceSession = lambda *args, **kwargs: session
+        transformers_module = types.ModuleType("transformers")
+        transformers_module.AutoTokenizer = FakeTokenizer
+        model = {
+            "id": "bge-v2-m3-onnx-fp32",
+            "local_path": "model",
+            "tokenizer_path": "tokenizer",
+            "sha256": "a" * 64,
+            "tokenizer_sha256": "b" * 64,
+            "model_file": "model.onnx",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            model_root = Path(directory) / "model"
+            model_root.mkdir()
+            (model_root / "model.onnx").write_bytes(b"synthetic")
+            tokenizer_root = Path(directory) / "tokenizer"
+            tokenizer_root.mkdir()
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "numpy": numpy_module,
+                        "onnxruntime": ort_module,
+                        "transformers": transformers_module,
+                    },
+                ),
+                patch.object(
+                    retrieval_benchmark,
+                    "_resolve_model_dir",
+                    side_effect=[model_root, tokenizer_root],
+                ),
+                patch.object(
+                    retrieval_benchmark,
+                    "_tree_digest",
+                    side_effect=["a" * 64, "b" * 64],
+                ),
+            ):
+                infer = retrieval_benchmark.build_onnx_reranker(
+                    model, threads=2, max_length=2
+                )
+                scores, truncated = infer(
+                    "query",
+                    [
+                        {"content": "a"},
+                        {"content": "bb"},
+                        {"content": "ccc"},
+                    ],
+                    float("inf"),
+                )
+
+        self.assertEqual(len(session_runs), 3)
+        self.assertEqual([len(feed["input_ids"]) for feed in session_runs], [1, 1, 1])
+        self.assertEqual(
+            tokenized_pairs,
+            [
+                ("query", "a"),
+                ("query", "a"),
+                ("query", "bb"),
+                ("query", "bb"),
+                ("query", "ccc"),
+                ("query", "ccc"),
+            ],
+        )
+        self.assertEqual(truncated, 1)
+        for score, expected in zip(
+            scores,
+            [0.52497918747894, 0.549833997312478, 0.574442516811659],
+            strict=True,
+        ):
+            self.assertAlmostEqual(score, expected)
 
     def test_retrieval_runs_reranking_when_embedding_corpus_is_blocked(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -412,9 +958,177 @@ class RetrievalContractTests(unittest.TestCase):
             self.assertEqual(comparison["status"], "REFERENCE_ONLY")
             self.assertFalse(comparison["performance_regression_judged"])
 
+    def test_runtime_comparison_identity_records_verified_model_evidence(self):
+        reranker_identity = {
+            "model_id": "BAAI/bge-reranker-v2-m3",
+            "revision": "rev-a",
+            "sha256": "a" * 64,
+            "tokenizer_sha256": "b" * 64,
+            "runtime": "onnxruntime",
+            "runtime_version": "1.20.0",
+            "backend": "CPUExecutionProvider",
+            "quantization": "FP32",
+            "threads": 8,
+            "max_length": 256,
+        }
+        embedder_identity = {
+            "model_id": "bge-m3",
+            "tag": "bge-m3",
+            "digest": "sha256:" + "c" * 64,
+            "runtime": "ollama",
+            "runtime_version": "0.5.7",
+            "backend": "CPU",
+            "quantization": "Q8_0",
+            "query_prefix_sha256": "d" * 64,
+            "document_prefix_sha256": "e" * 64,
+            "normalize_embeddings": True,
+            "expected_dimensions": "not-configured",
+        }
+
+        def completed_sub_suite(model_id, identity):
+            return {
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "completed_cases": 30,
+                "failed_cases": 0,
+                "not_run_cases": 0,
+                "models": {
+                    model_id: {
+                        "execution_status": "SUCCESS",
+                        "evaluation_status": "PASS",
+                        "completed_cases": 30,
+                        "failed_cases": 0,
+                        "not_run_cases": 0,
+                        "measurement_source": "runtime",
+                        "model_identity": identity,
+                        "metrics": {"p50_ms": 10, "p95_ms": 20},
+                    }
+                },
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(
+                retrieval_benchmark,
+                "run_reranking",
+                return_value=completed_sub_suite("bge", reranker_identity),
+            ),
+            patch.object(
+                retrieval_benchmark,
+                "run_embedding",
+                return_value=completed_sub_suite("bge", embedder_identity),
+            ),
+        ):
+            summary = retrieval_benchmark.run_retrieval_suite(
+                Path(directory) / "results",
+                config=retrieval_benchmark.load_registry(),
+            )
+
+        self.assertEqual(
+            summary["comparison_identity"]["model_identity"],
+            {
+                "reranking/bge": reranker_identity,
+                "embedding/bge": embedder_identity,
+            },
+        )
+        self.assertEqual(summary["comparison_identity"]["measurement_source"], "runtime")
+        self.assertEqual(
+            retrieval_benchmark.benchmark_tools.compare_runs(summary, summary)["status"],
+            "COMPARABLE",
+        )
+
+    def test_successful_reranker_records_its_pinned_runtime_identity(self):
+        config = retrieval_benchmark.load_registry()
+        model = next(
+            item for item in config["models"]
+            if item["id"] == "bge-v2-m3-onnx-fp32"
+        )
+        model.update({
+            "approved": True,
+            "revision": "rev-a",
+            "sha256": "a" * 64,
+            "tokenizer_sha256": "b" * 64,
+        })
+        config["models"] = [model]
+        cases = [{"id": f"Q{i:02}"} for i in range(30)]
+        workload = [{"case": case, "query": "q", "candidates": []} for case in cases]
+        measured = {
+            "execution_status": "SUCCESS",
+            "evaluation_status": "INCONCLUSIVE",
+            "completed_cases": 30,
+            "failed_cases": 0,
+            "not_run_cases": 0,
+            "metrics": {
+                "mrr": 1.0,
+                "ndcg_at_5": 1.0,
+                "hit_at_5": 1.0,
+                "p95_ms": 10.0,
+            },
+            "measurement_source": "runtime",
+            "details": [],
+        }
+
+        with (
+            patch.dict("os.environ", {"NEXUS_RETRIEVAL_REPO": "/synthetic/nexus"}),
+            patch.object(retrieval_benchmark, "_fixed_assets_status", return_value=None),
+            patch.object(
+                retrieval_benchmark,
+                "load_fixed_workload",
+                return_value=(cases, workload),
+            ),
+            patch.object(retrieval_benchmark, "_resource_guard", return_value=lambda: None),
+            patch.object(retrieval_benchmark, "build_reranker_adapter", return_value=lambda *args: [1.0]),
+            patch.object(retrieval_benchmark, "run_reranker_model", return_value=measured),
+            patch.object(
+                retrieval_benchmark,
+                "_reranker_runtime_versions",
+                return_value={"onnxruntime": "1.20.0", "transformers": "4.46.0"},
+            ),
+        ):
+            result = retrieval_benchmark.run_reranking(config)
+
+        identity = result["models"]["bge-v2-m3-onnx-fp32"]["model_identity"]
+        self.assertEqual(identity["sha256"], "a" * 64)
+        self.assertEqual(identity["tokenizer_sha256"], "b" * 64)
+        self.assertEqual(identity["runtime_version"]["onnxruntime"], "1.20.0")
+        self.assertEqual(identity["backend"], "CPUExecutionProvider")
+        self.assertEqual(identity["max_length"], 256)
+
+    def test_report_command_rebuilds_measurement_source_from_saved_summary(self):
+        summary = {
+            "run_id": "retrieval-fixture",
+            "suite_id": "nexus-retrieval-v1",
+            "execution_status": "SUCCESS",
+            "evaluation_status": "PASS",
+            "measurement_source": "fixture",
+            "sub_suites": {},
+            "policy_hash": "policy",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            with patch.object(
+                retrieval_benchmark.benchmark_tools,
+                "_validated_results_path",
+                side_effect=lambda path: Path(path),
+            ):
+                run_dir = retrieval_benchmark.benchmark_tools.save_run(
+                    root, summary["run_id"], summary, [], report="stale report\n"
+                )
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    status = retrieval_benchmark.benchmark_tools.main(
+                        ["report", "--results", str(root)]
+                    )
+
+            self.assertEqual(status, 0)
+            report = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("Measurement source: **fixture**", report)
+            self.assertEqual(output.getvalue(), report)
+
     def test_retrieval_report_is_rebuilt_from_saved_summary_and_details(self):
         summary = {
             "run_id": "retrieval-fixture",
+            "measurement_source": "mixed",
             "execution_status": "BLOCKED",
             "evaluation_status": "NOT_EVALUATED",
             "sub_suites": {
@@ -426,6 +1140,7 @@ class RetrievalContractTests(unittest.TestCase):
                             "evaluation_status": "PASS",
                             "quality_gate": "PASS",
                             "speed_gate": "PASS",
+                            "measurement_source": "fixture",
                             "metrics": {"mrr": 1.0, "p95_ms": 12.5},
                         }
                     },
@@ -436,7 +1151,9 @@ class RetrievalContractTests(unittest.TestCase):
 
         report = retrieval_benchmark.render_retrieval_report(summary, [])
 
+        self.assertIn("Measurement source: **mixed**", report)
         self.assertIn("| reranking | SUCCESS", report)
+        self.assertIn("| reranking | fixture | fixture | SUCCESS", report)
         self.assertIn("| PASS | PASS | 1.0 | 12.5 |", report)
         self.assertIn("| embedding | BLOCKED", report)
         self.assertIn("corpus is unavailable", report)

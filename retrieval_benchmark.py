@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
@@ -18,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import benchmark_tools
+
+
+class ResourceGuardStop(PermissionError):
+    """A suite-wide safety condition that must stop all remaining inference."""
 
 
 CONFIG = Path(__file__).with_name("benchmark-retrieval.json")
@@ -231,6 +236,87 @@ def _percentile(values: list[float], percentile: float) -> float:
     return ordered[math.ceil(percentile * len(ordered)) - 1]
 
 
+def _reranker_not_run(
+    model_id: str,
+    cases: list[dict[str, Any]],
+    reason: str,
+    *,
+    execution_status: str = "BLOCKED",
+    failure_code: str = "SUITE_TIMEOUT",
+) -> dict[str, Any]:
+    return {
+        **_blocked(reason),
+        "execution_status": execution_status,
+        "model_id": model_id,
+        "measurement_source": "not_measured",
+        "completed_cases": 0,
+        "failed_cases": 0,
+        "not_run_cases": len(cases),
+        "metrics": {},
+        "quality_gate": "INCONCLUSIVE",
+        "speed_gate": "INCONCLUSIVE",
+        "details": [
+            {
+                "case_id": case["id"],
+                "execution_status": "NOT_RUN",
+                "rank": None,
+                "elapsed_ms": None,
+                "failure_code": failure_code,
+            }
+            for case in cases
+        ],
+        "ranks": [None] * len(cases),
+    }
+
+
+def _not_run_cases(cases: list[dict[str, Any]], start: int, failure_code: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "case_id": case["id"],
+            "execution_status": "NOT_RUN",
+            "rank": None,
+            "elapsed_ms": None,
+            "failure_code": failure_code,
+        }
+        for case in cases[start:]
+    ]
+
+
+def _embedding_resource_block(
+    model: dict[str, Any],
+    cases: list[dict[str, Any]],
+    reason: str,
+    details: list[dict[str, Any]],
+    ranks: list[int | None],
+    recovered: list[str],
+) -> dict[str, Any]:
+    completed = sum(row["execution_status"] == "SUCCESS" for row in details)
+    details.extend(
+        {
+            "case_id": case["id"],
+            "execution_status": "NOT_RUN",
+            "rank": None,
+            "failure_code": "RESOURCE_STOP",
+        }
+        for case in cases[len(details):]
+    )
+    ranks.extend([None] * (len(cases) - len(ranks)))
+    return {
+        "model_id": model["id"],
+        "execution_status": "BLOCKED",
+        "evaluation_status": "NOT_EVALUATED",
+        "completed_cases": completed,
+        "failed_cases": 0,
+        "not_run_cases": len(cases) - completed,
+        "metrics": {},
+        "details": details,
+        "recovered_case_ids": recovered,
+        "measurement_source": "runtime" if completed else "not_measured",
+        "ranks": ranks,
+        "resource_stop_reason": reason,
+    }
+
+
 def run_reranker_model(
     model_id: str,
     cases: list[dict[str, Any]],
@@ -239,6 +325,7 @@ def run_reranker_model(
     *,
     case_timeout_seconds: float,
     suite_timeout_seconds: float,
+    suite_deadline: float | None = None,
     measurement_source: str = "runtime",
     clock: Any = time.monotonic,
     resource_check: Any = None,
@@ -247,17 +334,28 @@ def run_reranker_model(
         raise ValueError("reranker requires the fixed 30-case workload")
     if case_timeout_seconds <= 0 or suite_timeout_seconds <= 0:
         raise ValueError("reranker deadlines must be positive")
-    suite_deadline = clock() + suite_timeout_seconds
+    suite_deadline = min(
+        suite_deadline if suite_deadline is not None else float("inf"),
+        clock() + suite_timeout_seconds,
+    )
     first = next((entry for entry in workload if entry["candidates"]), None)
     if first:
+        warmup_started = clock()
+        if warmup_started >= suite_deadline:
+            return _reranker_not_run(
+                model_id, cases, "reranker suite deadline expired before warmup"
+            )
+        warmup_deadline = min(suite_deadline, warmup_started + case_timeout_seconds)
         try:
             if resource_check:
                 resource_check()
             warm_scores = infer(
                 first["query"],
                 first["candidates"][:1],
-                min(suite_deadline, clock() + case_timeout_seconds),
+                warmup_deadline,
             )
+            if clock() > warmup_deadline:
+                raise TimeoutError("reranker warmup deadline exceeded")
             values = warm_scores[0] if isinstance(warm_scores, tuple) else warm_scores
             if not isinstance(values, (list, tuple)) or len(values) != 1:
                 raise ValueError("reranker warmup score count mismatch")
@@ -266,30 +364,39 @@ def run_reranker_model(
             if resource_check:
                 resource_check()
         except Exception as exc:
-            return {
-                **_blocked(f"reranker warmup failed: {type(exc).__name__}"),
-                "execution_status": "ERROR",
-                "model_id": model_id,
-                "measurement_source": measurement_source,
-                "details": [],
-            }
+            if isinstance(exc, ResourceGuardStop):
+                blocked = _reranker_not_run(
+                    model_id,
+                    cases,
+                    str(exc),
+                    failure_code="RESOURCE_STOP",
+                )
+                blocked["resource_stop_reason"] = str(exc)
+                return blocked
+            timed_out = isinstance(exc, TimeoutError) or clock() >= suite_deadline
+            return _reranker_not_run(
+                model_id,
+                cases,
+                f"reranker warmup failed: {type(exc).__name__}",
+                execution_status="BLOCKED" if timed_out else "ERROR",
+                failure_code="SUITE_TIMEOUT" if timed_out else "WARMUP_ERROR",
+            )
     details = []
     ranks: list[int | None] = []
     latencies = []
     truncation_count = 0
     failed = 0
-    for entry in workload:
+    resource_stop_reason = None
+    suite_timeout = False
+    for index, entry in enumerate(workload):
         case = entry["case"]
         candidates = entry["candidates"]
         started = clock()
         if started >= suite_deadline:
-            details.append({
-                "case_id": case["id"], "execution_status": "NOT_RUN",
-                "rank": None, "elapsed_ms": None, "failure_code": "SUITE_TIMEOUT",
-            })
-            ranks.append(None)
-            failed += 1
-            continue
+            details.extend(_not_run_cases(cases, index, "SUITE_TIMEOUT"))
+            ranks.extend([None] * (len(workload) - index))
+            suite_timeout = True
+            break
         try:
             if resource_check:
                 resource_check()
@@ -317,14 +424,22 @@ def run_reranker_model(
             elapsed = (clock() - started) * 1000
             if elapsed > case_timeout_seconds * 1000 or clock() > suite_deadline:
                 raise TimeoutError("reranker case deadline exceeded")
-            if resource_check:
-                resource_check()
             ranks.append(rank)
             latencies.append(elapsed)
             details.append({
                 "case_id": case["id"], "execution_status": "SUCCESS",
                 "rank": rank, "elapsed_ms": round(elapsed, 3), "failure_code": None,
             })
+        except ResourceGuardStop as exc:
+            resource_stop_reason = str(exc)
+            ranks.append(None)
+            details.append({
+                "case_id": case["id"], "execution_status": "NOT_RUN",
+                "rank": None, "elapsed_ms": None, "failure_code": "RESOURCE_STOP",
+            })
+            ranks.extend([None] * (len(workload) - index - 1))
+            details.extend(_not_run_cases(cases, index + 1, "RESOURCE_STOP"))
+            break
         except Exception as exc:
             failed += 1
             ranks.append(None)
@@ -333,6 +448,15 @@ def run_reranker_model(
                 "rank": None, "elapsed_ms": round((clock() - started) * 1000, 3),
                 "failure_code": "TIMEOUT" if isinstance(exc, TimeoutError) else type(exc).__name__,
             })
+        if resource_check and details[-1]["execution_status"] == "SUCCESS":
+            try:
+                resource_check()
+            except ResourceGuardStop as exc:
+                resource_stop_reason = str(exc)
+                remaining = len(workload) - index - 1
+                ranks.extend([None] * remaining)
+                details.extend(_not_run_cases(cases, index + 1, "RESOURCE_STOP"))
+                break
     completed = sum(row["execution_status"] == "SUCCESS" for row in details)
     metrics = {}
     if completed == len(cases):
@@ -344,8 +468,16 @@ def run_reranker_model(
         })
     return {
         "model_id": model_id,
-        "execution_status": "SUCCESS" if completed == len(cases) else "PARTIAL",
-        "evaluation_status": "INCONCLUSIVE",
+        "execution_status": (
+            "BLOCKED"
+            if resource_stop_reason or suite_timeout
+            else "SUCCESS" if completed == len(cases) else "PARTIAL"
+        ),
+        "evaluation_status": (
+            "NOT_EVALUATED"
+            if resource_stop_reason or suite_timeout
+            else "INCONCLUSIVE"
+        ),
         "completed_cases": completed,
         "failed_cases": failed,
         "not_run_cases": len(cases) - completed - failed,
@@ -355,6 +487,12 @@ def run_reranker_model(
         "measurement_source": measurement_source,
         "details": details,
         "ranks": ranks,
+        **(
+            {"resource_stop_reason": resource_stop_reason}
+            if resource_stop_reason
+            else {}
+        ),
+        **({"reason": "reranker suite deadline expired"} if suite_timeout else {}),
     }
 
 
@@ -384,35 +522,38 @@ def run_embedding_model(
     index_started = clock()
     expected_dimensions = model.get("expected_dimensions")
     normalize = model.get("normalize_embeddings") is True
-    for chunk in chunks:
-        if resource_check:
-            resource_check()
-        prefix = model.get("document_prefix") or ""
-        try:
-            formatted = prefix.format(path=chunk["path"])
-        except (KeyError, ValueError) as exc:
-            raise ValueError("invalid embedding document prefix") from exc
-        text = formatted + chunk["content"]
-        if clock() >= deadline:
-            raise TimeoutError("embedding model deadline exceeded while creating exact index")
-        request_deadline = min(deadline, clock() + request_timeout_seconds)
-        vectors = embed_texts([text], request_deadline)
-        checked = validate_vectors(
-            vectors,
-            1,
-            expected_dimensions=expected_dimensions,
-            normalize=normalize,
-        )
-        expected_dimensions = len(checked[0])
-        doc_vectors.append(checked[0])
-        docs.append({
-            "id": chunk["id"],
-            "file": chunk["path"],
-            "content": chunk["content"],
-            "vector": checked[0],
-        })
-        if resource_check:
-            resource_check()
+    try:
+        for chunk in chunks:
+            if resource_check:
+                resource_check()
+            prefix = model.get("document_prefix") or ""
+            try:
+                formatted = prefix.format(path=chunk["path"])
+            except (KeyError, ValueError) as exc:
+                raise ValueError("invalid embedding document prefix") from exc
+            text = formatted + chunk["content"]
+            if clock() >= deadline:
+                raise TimeoutError("embedding model deadline exceeded while creating exact index")
+            request_deadline = min(deadline, clock() + request_timeout_seconds)
+            vectors = embed_texts([text], request_deadline)
+            checked = validate_vectors(
+                vectors,
+                1,
+                expected_dimensions=expected_dimensions,
+                normalize=normalize,
+            )
+            expected_dimensions = len(checked[0])
+            doc_vectors.append(checked[0])
+            docs.append({
+                "id": chunk["id"],
+                "file": chunk["path"],
+                "content": chunk["content"],
+                "vector": checked[0],
+            })
+            if resource_check:
+                resource_check()
+    except ResourceGuardStop as exc:
+        return _embedding_resource_block(model, cases, str(exc), [], [], [])
     index_ms = (clock() - index_started) * 1000
     ranks: list[int | None] = []
     hit_at_50 = 0
@@ -422,36 +563,34 @@ def run_embedding_model(
     recovered = []
     for index, case in enumerate(cases):
         if clock() >= deadline:
-            details.append({
-                "case_id": case["id"], "execution_status": "NOT_RUN",
-                "rank": None, "failure_code": "MODEL_TIMEOUT",
-            })
-            ranks.append(None)
-            continue
+            details.extend(_not_run_cases(cases, index, "MODEL_TIMEOUT"))
+            ranks.extend([None] * (len(cases) - index))
+            break
         started = clock()
-        if resource_check:
-            resource_check()
-        prefix = model.get("query_prefix") or ""
-        query = prefix + case["query"]
-        request_deadline = min(deadline, clock() + request_timeout_seconds)
-        vectors = embed_texts([query], request_deadline)
-        query_vector = validate_vectors(
-            vectors,
-            1,
-            expected_dimensions=expected_dimensions,
-            normalize=normalize,
-        )[0]
-        ranked = exact_cosine_rank(query_vector, docs)
-        top100 = [document for document, _ in ranked[:100]]
-        rank = first_rank(top100, case)
+        try:
+            if resource_check:
+                resource_check()
+            prefix = model.get("query_prefix") or ""
+            query = prefix + case["query"]
+            request_deadline = min(deadline, clock() + request_timeout_seconds)
+            vectors = embed_texts([query], request_deadline)
+            query_vector = validate_vectors(
+                vectors,
+                1,
+                expected_dimensions=expected_dimensions,
+                normalize=normalize,
+            )[0]
+            ranked = exact_cosine_rank(query_vector, docs)
+            top100 = [document for document, _ in ranked[:100]]
+            rank = first_rank(top100, case)
+            elapsed = (clock() - started) * 1000
+            if elapsed > request_timeout_seconds * 1000 or clock() > deadline:
+                raise TimeoutError(f"embedding query deadline exceeded: {case['id']}")
+        except ResourceGuardStop as exc:
+            return _embedding_resource_block(model, cases, str(exc), details, ranks, recovered)
         ranks.append(rank)
         hit_at_50 += rank is not None and rank <= 50
         hit_at_100 += rank is not None and rank <= 100
-        elapsed = (clock() - started) * 1000
-        if elapsed > request_timeout_seconds * 1000 or clock() > deadline:
-            raise TimeoutError(f"embedding query deadline exceeded: {case['id']}")
-        if resource_check:
-            resource_check()
         latencies.append(elapsed)
         if capture_candidates is not None and index < len(capture_candidates):
             if first_rank(capture_candidates[index], case) is None and rank is not None:
@@ -460,6 +599,11 @@ def run_embedding_model(
             "case_id": case["id"], "execution_status": "SUCCESS",
             "rank": rank, "elapsed_ms": round(elapsed, 3), "failure_code": None,
         })
+        if resource_check:
+            try:
+                resource_check()
+            except ResourceGuardStop as exc:
+                return _embedding_resource_block(model, cases, str(exc), details, ranks, recovered)
     if len(ranks) != len(cases) or any(row["execution_status"] != "SUCCESS" for row in details):
         completed = sum(row["execution_status"] == "SUCCESS" for row in details)
         return {
@@ -523,17 +667,37 @@ def evaluate_embedding_gate(
     current: dict[str, Any],
     bge_baseline: dict[str, Any] | None,
 ) -> str:
-    hit = current.get("hit_at_20")
+    current_metrics = current.get("metrics", current)
+    baseline_metrics = (
+        bge_baseline.get("metrics", bge_baseline)
+        if isinstance(bge_baseline, dict)
+        else None
+    )
+    corpus_hash = current.get("corpus_hash")
+    baseline_corpus_hash = (
+        bge_baseline.get("corpus_hash")
+        if isinstance(bge_baseline, dict)
+        else None
+    )
     if (
-        bge_baseline is None
-        or current.get("corpus_hash") != bge_baseline.get("corpus_hash")
-        or not isinstance(hit, (int, float))
-        or not math.isfinite(hit)
-        or not isinstance(bge_baseline.get("hit_at_20"), (int, float))
-        or not math.isfinite(bge_baseline["hit_at_20"])
+        not isinstance(current_metrics, dict)
+        or not isinstance(baseline_metrics, dict)
+        or not isinstance(corpus_hash, str)
+        or not corpus_hash
+        or corpus_hash != baseline_corpus_hash
+        or not isinstance(current_metrics.get("hit_at_20"), (int, float))
+        or isinstance(current_metrics["hit_at_20"], bool)
+        or not math.isfinite(current_metrics["hit_at_20"])
+        or not isinstance(baseline_metrics.get("hit_at_20"), (int, float))
+        or isinstance(baseline_metrics["hit_at_20"], bool)
+        or not math.isfinite(baseline_metrics["hit_at_20"])
     ):
         return "INCONCLUSIVE"
-    return "PASS" if hit >= bge_baseline["hit_at_20"] else "FAIL"
+    return (
+        "PASS"
+        if current_metrics["hit_at_20"] >= baseline_metrics["hit_at_20"]
+        else "FAIL"
+    )
 
 
 def load_registry(path: Path = CONFIG) -> dict[str, Any]:
@@ -784,39 +948,43 @@ def build_onnx_reranker(model: dict[str, Any], *, threads: int, max_length: int)
     )
 
     def infer(query: str, candidates: list[dict[str, Any]], deadline: float) -> tuple[list[float], int]:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("reranker query deadline exceeded")
         texts = [item["content"] for item in candidates]
-        original = tokenizer(
-            [query] * len(texts),
-            texts,
-            padding=False,
-            truncation=False,
-        )
-        truncated = sum(len(ids) > max_length for ids in original["input_ids"])
-        encoded = tokenizer(
-            [query] * len(texts),
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            return_tensors="np",
-        )
-        feeds = {}
-        for name, item in inputs.items():
-            if name not in encoded:
-                raise ValueError(f"tokenizer did not provide required ONNX input: {name}")
-            if item.type == "tensor(int64)":
-                feeds[name] = np.asarray(encoded[name], dtype=np.int64)
-            elif item.type == "tensor(int32)":
-                feeds[name] = np.asarray(encoded[name], dtype=np.int32)
-            else:
-                raise ValueError(f"unsupported ONNX input dtype for {name}: {item.type}")
-        logits = session.run([output.name], feeds)
-        if time.monotonic() > deadline:
-            raise TimeoutError("reranker query deadline exceeded")
-        raw = logits[0].tolist()
-        return normalize_onnx_scores(raw, len(candidates)), truncated
+        scores = []
+        truncated = 0
+        for text in texts:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("reranker query deadline exceeded")
+            original = tokenizer(
+                [query],
+                [text],
+                padding=False,
+                truncation=False,
+            )
+            truncated += len(original["input_ids"][0]) > max_length
+            encoded = tokenizer(
+                [query],
+                [text],
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                return_tensors="np",
+            )
+            feeds = {}
+            for name, item in inputs.items():
+                if name not in encoded:
+                    raise ValueError(f"tokenizer did not provide required ONNX input: {name}")
+                if item.type == "tensor(int64)":
+                    feeds[name] = np.asarray(encoded[name], dtype=np.int64)
+                elif item.type == "tensor(int32)":
+                    feeds[name] = np.asarray(encoded[name], dtype=np.int32)
+                else:
+                    raise ValueError(f"unsupported ONNX input dtype for {name}: {item.type}")
+            logits = session.run([output.name], feeds)
+            if time.monotonic() > deadline:
+                raise TimeoutError("reranker query deadline exceeded")
+            raw = logits[0].tolist()
+            scores.extend(normalize_onnx_scores(raw, 1))
+        return scores, truncated
 
     return infer
 
@@ -858,6 +1026,20 @@ def build_reranker_adapter(model: dict[str, Any], *, threads: int, max_length: i
     if model["id"] == "student-v2":
         return build_student_reranker(model, threads=threads, max_length=max_length)
     raise ValueError("unsupported reranker runtime")
+
+
+def _reranker_runtime_versions(runtime: str) -> dict[str, str]:
+    packages = {
+        "onnxruntime": ("onnxruntime", "transformers"),
+        "transformers": ("torch", "transformers"),
+    }.get(runtime, ())
+    versions = {}
+    for package in packages:
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "UNKNOWN"
+    return versions
 
 
 def ollama_embed_texts(
@@ -953,7 +1135,7 @@ def _resource_guard(minimum_mem_bytes: int = 8 * 1024**3) -> Any:
     previous = benchmark_tools._read_host()
     available = previous.get("mem_available_bytes")
     if not isinstance(available, int) or available < minimum_mem_bytes:
-        raise PermissionError("resource preflight requires at least 8 GiB MemAvailable")
+        raise ResourceGuardStop("resource preflight requires at least 8 GiB MemAvailable")
     previous_swap = previous.get("swap_free_bytes")
     consecutive_swap_drops = 0
 
@@ -962,12 +1144,12 @@ def _resource_guard(minimum_mem_bytes: int = 8 * 1024**3) -> Any:
         current = benchmark_tools._read_host()
         current_available = current.get("mem_available_bytes")
         if not isinstance(current_available, int) or current_available < minimum_mem_bytes:
-            raise PermissionError("MemAvailable fell below the 8 GiB safety threshold")
+            raise ResourceGuardStop("MemAvailable fell below the 8 GiB safety threshold")
         current_swap = current.get("swap_free_bytes")
         if previous_swap is not None and current_swap is not None and current_swap < previous_swap:
             consecutive_swap_drops += 1
             if consecutive_swap_drops >= 2:
-                raise PermissionError("Swap use increased continuously")
+                raise ResourceGuardStop("Swap use increased continuously")
         else:
             consecutive_swap_drops = 0
         previous_swap = current_swap
@@ -980,7 +1162,7 @@ def _model_failure(status: str, reason: str, model_id: str) -> dict[str, Any]:
         **_blocked(reason),
         "execution_status": status,
         "model_id": model_id,
-        "measurement_source": "runtime",
+        "measurement_source": "not_measured",
     }
 
 
@@ -1026,6 +1208,8 @@ def _finish_reranker_models(
 
 
 def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
+    conditions = config["policy"]["reranking"]
+    suite_deadline = time.monotonic() + conditions["suite_timeout_seconds"]
     missing = _fixed_assets_status(config)
     if missing:
         return {**_blocked(missing), "models": {}}
@@ -1055,24 +1239,61 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
     if approved:
         try:
             resource_check = _resource_guard()
+        except ResourceGuardStop as exc:
+            stopped = _finish_reranker_models({
+                model["id"]: _reranker_not_run(
+                    model["id"],
+                    cases,
+                    str(exc),
+                    failure_code="RESOURCE_STOP",
+                )
+                for model in rerankers
+            }, config["policy"]["reranking"])
+            stopped["resource_stop_reason"] = str(exc)
+            return stopped
         except PermissionError as exc:
             return _finish_reranker_models({
                 model["id"]: _model_failure("BLOCKED", str(exc), model["id"])
                 for model in rerankers
             }, config["policy"]["reranking"])
-    conditions = config["policy"]["reranking"]
+    resource_stop_reason = None
     for model in rerankers:
+        if resource_stop_reason:
+            model_results[model["id"]] = _reranker_not_run(
+                model["id"],
+                cases,
+                resource_stop_reason,
+                failure_code="RESOURCE_STOP",
+            )
+            model_results[model["id"]]["resource_stop_reason"] = resource_stop_reason
+            continue
         if not model["approved"]:
             model_results[model["id"]] = _model_failure(
                 "BLOCKED", "model identity is unapproved or unpinned", model["id"]
             )
             continue
+        if time.monotonic() >= suite_deadline:
+            model_results[model["id"]] = _reranker_not_run(
+                model["id"],
+                cases,
+                "reranker suite deadline expired before model start",
+            )
+            continue
         try:
+            if resource_check:
+                resource_check()
             infer = build_reranker_adapter(
                 model,
                 threads=min(conditions["max_threads"], os.cpu_count() or 1),
                 max_length=conditions["max_length"],
             )
+            if time.monotonic() >= suite_deadline:
+                model_results[model["id"]] = _reranker_not_run(
+                    model["id"],
+                    cases,
+                    "reranker suite deadline expired while preparing model",
+                )
+                continue
             result = run_reranker_model(
                 model["id"],
                 cases,
@@ -1080,9 +1301,38 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
                 infer,
                 case_timeout_seconds=conditions["case_timeout_seconds"],
                 suite_timeout_seconds=conditions["suite_timeout_seconds"],
+                suite_deadline=suite_deadline,
                 resource_check=resource_check,
             )
+            if result["execution_status"] == "SUCCESS":
+                result["model_identity"] = {
+                    "model_id": model["model_id"],
+                    "revision": model["revision"] or "local-digest-pinned",
+                    "sha256": model["sha256"],
+                    "tokenizer_sha256": model["tokenizer_sha256"],
+                    "runtime": model["runtime"],
+                    "runtime_version": _reranker_runtime_versions(model["runtime"]),
+                    "backend": model["backend"],
+                    "quantization": (
+                        model["quantization"]
+                        if model["quantization"] != "UNKNOWN"
+                        else "identified-by-model-sha256"
+                    ),
+                    "threads": min(conditions["max_threads"], os.cpu_count() or 1),
+                    "max_length": conditions["max_length"],
+                }
             model_results[model["id"]] = result
+            if result.get("resource_stop_reason"):
+                resource_stop_reason = result["resource_stop_reason"]
+        except ResourceGuardStop as exc:
+            resource_stop_reason = str(exc)
+            model_results[model["id"]] = _reranker_not_run(
+                model["id"],
+                cases,
+                resource_stop_reason,
+                failure_code="RESOURCE_STOP",
+            )
+            model_results[model["id"]]["resource_stop_reason"] = resource_stop_reason
         except ModuleNotFoundError as exc:
             model_results[model["id"]] = _model_failure(
                 "UNSUPPORTED", f"required local runtime dependency unavailable: {exc.name}", model["id"]
@@ -1093,7 +1343,10 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
             model_results[model["id"]] = _model_failure(
                 "ERROR", f"reranker failed: {type(exc).__name__}", model["id"]
             )
-    return _finish_reranker_models(model_results, conditions)
+    finished = _finish_reranker_models(model_results, conditions)
+    if resource_stop_reason:
+        finished["resource_stop_reason"] = resource_stop_reason
+    return finished
 
 
 def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
@@ -1149,6 +1402,27 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
     if approved:
         try:
             resource_check = _resource_guard()
+        except ResourceGuardStop as exc:
+            stopped_models = {
+                model["id"]: _embedding_resource_block(
+                    model, cases, str(exc), [], [], []
+                )
+                for model in embed_models
+            }
+            return {
+                "execution_status": "BLOCKED",
+                "evaluation_status": "NOT_EVALUATED",
+                "completed_cases": 0,
+                "failed_cases": 0,
+                "not_run_cases": sum(
+                    item["not_run_cases"] for item in stopped_models.values()
+                ),
+                "reason": str(exc),
+                "resource_stop_reason": str(exc),
+                "models": stopped_models,
+                "metrics": {},
+                "corpus_sha256": corpus["manifest_sha256"],
+            }
         except PermissionError as exc:
             return {**_blocked(str(exc)), "models": {
                 model["id"]: _model_failure("BLOCKED", str(exc), model["id"])
@@ -1156,13 +1430,21 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
             }}
     else:
         resource_check = None
+    resource_stop_reason = None
     for model in embed_models:
+        if resource_stop_reason:
+            model_results[model["id"]] = _embedding_resource_block(
+                model, cases, resource_stop_reason, [], [], []
+            )
+            continue
         if not model["approved"]:
             model_results[model["id"]] = _model_failure(
                 "BLOCKED", "model identity is unapproved or unpinned", model["id"]
             )
             continue
         try:
+            if resource_check:
+                resource_check()
             client = benchmark_tools.OllamaClient(
                 "http://127.0.0.1:11434",
                 conditions["request_timeout_seconds"],
@@ -1188,12 +1470,36 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
                 model_timeout_seconds=conditions["model_timeout_seconds"],
                 resource_check=resource_check,
             )
-            result["model_identity"] = {
-                "tag": model["tag"],
-                "digest": digest,
-                "runtime_version": runtime.get("version", "UNKNOWN"),
-            }
+            if result["execution_status"] == "SUCCESS":
+                result["model_identity"] = {
+                    "model_id": model["model_id"],
+                    "tag": model["tag"],
+                    "digest": digest,
+                    "runtime_version": runtime.get("version", "UNKNOWN"),
+                    "runtime": model["runtime"],
+                    "backend": model["backend"],
+                    "quantization": (
+                        model["quantization"]
+                        if model["quantization"] != "UNKNOWN"
+                        else "identified-by-model-digest"
+                    ),
+                    "query_prefix_sha256": sha256_text(model["query_prefix"]),
+                    "document_prefix_sha256": sha256_text(model["document_prefix"]),
+                    "normalize_embeddings": model["normalize_embeddings"],
+                    "expected_dimensions": (
+                        model["expected_dimensions"]
+                        if model["expected_dimensions"] is not None
+                        else "not-configured"
+                    ),
+                }
             model_results[model["id"]] = result
+            if result.get("resource_stop_reason"):
+                resource_stop_reason = result["resource_stop_reason"]
+        except ResourceGuardStop as exc:
+            resource_stop_reason = str(exc)
+            model_results[model["id"]] = _embedding_resource_block(
+                model, cases, resource_stop_reason, [], [], []
+            )
         except PermissionError as exc:
             model_results[model["id"]] = _model_failure("BLOCKED", str(exc), model["id"])
         except TimeoutError as exc:
@@ -1204,11 +1510,11 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
                 status, f"embedding failed: {type(exc).__name__}", model["id"]
             )
     bge = model_results.get("bge-m3")
-    bge_metrics = bge.get("metrics") if bge and bge["execution_status"] == "SUCCESS" else None
+    bge_baseline = bge if bge and bge["execution_status"] == "SUCCESS" else None
     for model_id, result in model_results.items():
         if result["execution_status"] == "SUCCESS":
-            gate = evaluate_embedding_gate(result, bge_metrics)
-            result["quality_gate"] = "PASS" if model_id == "bge-m3" and bge_metrics else gate
+            gate = evaluate_embedding_gate(result, bge_baseline)
+            result["quality_gate"] = gate
             result["speed_gate"] = "NOT_EVALUATED"
             result["evaluation_status"] = result["quality_gate"]
     states = [result["execution_status"] for result in model_results.values()]
@@ -1219,7 +1525,7 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
     evaluation = "FAIL" if "FAIL" in evals else (
         "PASS" if evals and all(value == "PASS" for value in evals) else "INCONCLUSIVE"
     )
-    return {
+    result = {
         "execution_status": execution,
         "evaluation_status": evaluation,
         "models": model_results,
@@ -1229,6 +1535,9 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
         "metrics": {},
         "corpus_sha256": corpus["manifest_sha256"],
     }
+    if resource_stop_reason:
+        result["resource_stop_reason"] = resource_stop_reason
+    return result
 
 
 def _overall_status(sub_suites: dict[str, dict[str, Any]]) -> tuple[str, str]:
@@ -1253,6 +1562,7 @@ def render_retrieval_report(summary: dict[str, Any], details: list[dict[str, Any
         "",
         f"- Execution: **{summary['execution_status']}**",
         f"- Evaluation: **{summary['evaluation_status']}**",
+        f"- Measurement source: **{summary.get('measurement_source', 'UNKNOWN')}**",
         f"- Policy hash: `{summary.get('policy_hash', 'UNKNOWN')}`",
         "",
         "| Sub-suite | Execution | Evaluation | Completed | Failed | Not run | Reason |",
@@ -1270,14 +1580,15 @@ def render_retrieval_report(summary: dict[str, Any], details: list[dict[str, Any
         "",
         "## Registered model status",
         "",
-        "| Sub-suite | Model | Execution | Evaluation | Quality gate | Speed gate | MRR | p95 (ms) | Reason |",
-        "|---|---|---|---|---|---|---:|---:|---|",
+        "| Sub-suite | Model | Source | Execution | Evaluation | Quality gate | Speed gate | MRR | p95 (ms) | Reason |",
+        "|---|---|---|---|---|---|---|---:|---:|---|",
     ]
     for name in ("reranking", "embedding"):
         for model_id, item in summary.get("sub_suites", {}).get(name, {}).get("models", {}).items():
             metrics = item.get("metrics", {})
             lines.append(
-                f"| {name} | {model_id} | {item.get('execution_status', 'UNKNOWN')} | "
+                f"| {name} | {model_id} | {item.get('measurement_source', 'UNKNOWN')} | "
+                f"{item.get('execution_status', 'UNKNOWN')} | "
                 f"{item.get('evaluation_status', 'NOT_EVALUATED')} | "
                 f"{item.get('quality_gate', 'NOT_EVALUATED')} | "
                 f"{item.get('speed_gate', 'NOT_EVALUATED')} | "
@@ -1295,6 +1606,46 @@ def render_retrieval_report(summary: dict[str, Any], details: list[dict[str, Any
     return "\n".join(lines) + "\n"
 
 
+def _resource_stopped_sub_suite(
+    name: str,
+    config: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    ids = (
+        {
+            "horizon-multilingual-reranker-small", "bge-v2-m3-onnx-fp32",
+            "bge-v2-m3-onnx-int8", "student-v2",
+        }
+        if name == "reranking"
+        else {"embeddinggemma-2-270m-q8_0-text", "bge-m3"}
+    )
+    cases = [{"id": f"Q{index:02}"} for index in range(config["policy"][name]["case_count"])]
+    models = {}
+    for model in config["models"]:
+        if model["id"] not in ids:
+            continue
+        if name == "reranking":
+            result = _reranker_not_run(
+                model["id"], cases, reason, failure_code="RESOURCE_STOP"
+            )
+        else:
+            result = _embedding_resource_block(
+                model, cases, reason, [], [], []
+            )
+        models[model["id"]] = result
+    return {
+        "execution_status": "BLOCKED",
+        "evaluation_status": "NOT_EVALUATED",
+        "completed_cases": 0,
+        "failed_cases": 0,
+        "not_run_cases": sum(item["not_run_cases"] for item in models.values()),
+        "reason": reason,
+        "resource_stop_reason": reason,
+        "models": models,
+        "metrics": {},
+    }
+
+
 def run_retrieval_suite(
     results: Path,
     *,
@@ -1304,9 +1655,17 @@ def run_retrieval_suite(
     started = datetime.now(timezone.utc).isoformat()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-retrieval-" + uuid.uuid4().hex[:8]
     sub_suites: dict[str, dict[str, Any]] = {}
+    resource_stop_reason = None
     for name, runner in (("reranking", run_reranking), ("embedding", run_embedding)):
+        if resource_stop_reason:
+            sub_suites[name] = _resource_stopped_sub_suite(
+                name, registry, resource_stop_reason
+            )
+            continue
         try:
-            sub_suites[name] = runner(registry)
+            result = runner(registry)
+            sub_suites[name] = result
+            resource_stop_reason = result.get("resource_stop_reason")
         except Exception as exc:
             sub_suites[name] = {
                 **_blocked(f"runner error: {type(exc).__name__}"),
@@ -1338,13 +1697,20 @@ def run_retrieval_suite(
         for model_id, item in suite.get("models", {}).items()
         if item.get("execution_status") == "SUCCESS" and item.get("metrics")
     }
+    model_identity = {
+        f"{suite_name}/{model_id}": item.get("model_identity")
+        for suite_name, suite in sub_suites.items()
+        for model_id, item in suite.get("models", {}).items()
+        if item.get("execution_status") == "SUCCESS"
+    }
     measurement_sources = {
         item.get("measurement_source", suite.get("measurement_source", "runtime"))
         for suite in sub_suites.values()
         for item in suite.get("models", {}).values()
+        if item.get("execution_status") == "SUCCESS"
     }
     if not measurement_sources:
-        measurement_sources = {"runtime"}
+        measurement_sources = {"not_measured"}
     suite_measurement_source = (
         next(iter(measurement_sources)) if len(measurement_sources) == 1 else "mixed"
     )
@@ -1387,10 +1753,10 @@ def run_retrieval_suite(
             "policy_hash": _json_hash(registry["policy"]),
             "runtime": "retrieval-local",
             "runtime_version": sys.version.split()[0],
-            "backend": "UNKNOWN",
-            "host": {},
+            "backend": "retrieval-local",
+            "host": benchmark_tools._stable_host_identity(benchmark_tools._read_host()),
             "conditions": registry["policy"],
-            "model_identity": {model["id"]: model for model in registry["models"]},
+            "model_identity": model_identity,
         },
         "counts": {
             "passed": 0,

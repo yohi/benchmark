@@ -25,6 +25,12 @@ Markdown from saved JSON/JSONL without inference or external connections.
 `make compare` is also offline; without `BASELINE`, it prints `NO_BASELINE`.
 Different suite, dataset, policy, model identity, runtime, backend, host, or run
 conditions are reported as reference-only rather than called a regression.
+Retrieval runs are comparable only when both complete runs record runtime
+measurement provenance, fixed data and policy hashes, stable host and runtime
+identity, complete per-model identities, and matching conditions. Missing or
+unknown identity fields, fixture measurements, and mixed provenance remain
+reference-only. `make report` rebuilds the retrieval measurement-source label
+from the saved summary.
 
 ## Configuration and safety
 

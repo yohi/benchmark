@@ -819,6 +819,118 @@ class RunAndCompareTests(unittest.TestCase):
         self.assertEqual(result["status"], "REFERENCE_ONLY")
         self.assertFalse(result["performance_regression_judged"])
 
+    def test_compare_requires_complete_runtime_identity_for_retrieval_runs(self):
+        identity = {
+            "suite_id": "nexus-retrieval-v1",
+            "measurement_source": "runtime",
+            "dataset_hash": "dataset-sha256",
+            "policy_hash": "policy-sha256",
+            "runtime": "retrieval-local",
+            "runtime_version": "3.15.0",
+            "backend": "retrieval-local",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"batch_size": 1, "max_length": 256},
+            "model_identity": {
+                "reranking/bge": {
+                    "model_id": "BAAI/bge-reranker-v2-m3",
+                    "revision": "rev-a",
+                    "sha256": "a" * 64,
+                    "tokenizer_sha256": "b" * 64,
+                    "runtime": "onnxruntime",
+                    "runtime_version": "1.20.0",
+                    "backend": "CPUExecutionProvider",
+                    "quantization": "FP32",
+                    "threads": 8,
+                    "max_length": 256,
+                },
+                "embedding/bge": {
+                    "model_id": "bge-m3",
+                    "tag": "bge-m3",
+                    "digest": "sha256:" + "c" * 64,
+                    "runtime": "ollama",
+                    "runtime_version": "0.5.7",
+                    "backend": "CPU",
+                    "quantization": "Q8_0",
+                    "query_prefix_sha256": "d" * 64,
+                    "document_prefix_sha256": "e" * 64,
+                    "normalize_embeddings": True,
+                    "expected_dimensions": "not-configured",
+                },
+            },
+        }
+
+        def run(run_id):
+            return {
+                "run_id": run_id,
+                "suite_id": "nexus-retrieval-v1",
+                "execution_status": "SUCCESS",
+                "evaluation_status": "PASS",
+                "measurement_source": "runtime",
+                "counts": {"passed": 0, "failed": 0, "not_run": 0},
+                "sub_suites": {
+                    name: {
+                        "execution_status": "SUCCESS",
+                        "models": {
+                            model_id: {
+                                "execution_status": "SUCCESS",
+                                "completed_cases": 30,
+                                "failed_cases": 0,
+                                "not_run_cases": 0,
+                            }
+                        },
+                    }
+                    for name, model_id in (
+                        ("reranking", "bge"),
+                        ("embedding", "bge"),
+                    )
+                },
+                "comparison_identity": copy.deepcopy(identity),
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        self.assertEqual(compare_runs(run("latest"), run("baseline"))["status"], "COMPARABLE")
+
+        fixture = run("fixture")
+        fixture["measurement_source"] = "fixture"
+        fixture["comparison_identity"]["measurement_source"] = "fixture"
+        mixed = run("mixed")
+        mixed["measurement_source"] = "mixed"
+        mixed["comparison_identity"]["measurement_source"] = "mixed"
+        incomplete = run("incomplete")
+        incomplete["comparison_identity"]["model_identity"]["embedding/bge"]["digest"] = None
+        partial = run("partial")
+        partial["sub_suites"]["embedding"]["execution_status"] = "PARTIAL"
+        different_data = run("different-data")
+        different_data["comparison_identity"]["dataset_hash"] = "other-dataset"
+        different_policy = run("different-policy")
+        different_policy["comparison_identity"]["policy_hash"] = "other-policy"
+        different_model = run("different-model")
+        different_model["comparison_identity"]["model_identity"]["embedding/bge"]["digest"] = (
+            "sha256:" + "f" * 64
+        )
+        malformed_model = run("malformed-model")
+        malformed_model["comparison_identity"]["model_identity"]["embedding/bge"]["runtime"] = []
+        malformed_identity = run("malformed-identity")
+        malformed_identity["comparison_identity"] = None
+        different_conditions = run("different-conditions")
+        different_conditions["comparison_identity"]["conditions"] = {"batch_size": 2}
+        for latest in (
+            fixture,
+            mixed,
+            incomplete,
+            partial,
+            different_data,
+            different_policy,
+            different_model,
+            malformed_model,
+            malformed_identity,
+            different_conditions,
+        ):
+            with self.subTest(run_id=latest["run_id"]):
+                comparison = compare_runs(latest, run("baseline"))
+                self.assertEqual(comparison["status"], "REFERENCE_ONLY")
+                self.assertFalse(comparison["performance_regression_judged"])
+
     def test_comparison_identity_excludes_transient_memory_values(self):
         details = [
             {"case_id": f"C{i}", "execution_status": "SUCCESS", "passed": True, "elapsed_ms": 10}
