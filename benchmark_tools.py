@@ -358,6 +358,7 @@ class OllamaClient:
         *,
         timeout: float | None = None,
         deadline: float | None = None,
+        on_abort: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, Any]:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         started = time.monotonic()
@@ -375,6 +376,8 @@ class OllamaClient:
         )
         deadline_timer.daemon = True
         deadline_timer.start()
+        if on_abort is not None:
+            on_abort(connection.abort)
         response = None
         try:
             connection.request(
@@ -476,8 +479,11 @@ class OllamaClient:
         *,
         timeout: float | None = None,
         deadline: float | None = None,
+        on_abort: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, Any]:
-        return self.request("/api/chat", payload, timeout=timeout, deadline=deadline)
+        return self.request(
+            "/api/chat", payload, timeout=timeout, deadline=deadline, on_abort=on_abort
+        )
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -718,7 +724,19 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
         return False
     decision_suite = run.get("suite_id") == "systemone-decision-v1"
     retrieval_suite = run.get("suite_id") == "nexus-retrieval-v1"
-    if retrieval_suite:
+    coding_suite = run.get("suite_id") == "local-coding-reasoning-v1"
+    if coding_suite:
+        models = run.get("models")
+        if (
+            run.get("measurement_source") != "runtime"
+            or run.get("working_tree_dirty") is not False
+            or not_run != 0
+            or passed + failed != 12
+            or not isinstance(models, dict)
+            or any(model.get("execution_status") != "SUCCESS" for model in models.values())
+        ):
+            return False
+    elif retrieval_suite:
         sub_suites = run.get("sub_suites")
         if (
             run.get("measurement_source") != "runtime"
@@ -764,7 +782,7 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
     identity = run.get("comparison_identity")
     if not isinstance(identity, dict):
         return False
-    if (decision_suite or retrieval_suite) and identity.get("measurement_source") != "runtime":
+    if (decision_suite or retrieval_suite or coding_suite) and identity.get("measurement_source") != "runtime":
         return False
     required = ("dataset_hash", "policy_hash", "runtime", "backend", "host", "conditions")
     if any(key not in identity or _identity_has_unknown(identity[key]) for key in required):
@@ -789,6 +807,13 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
                 for value in model.values()
             )
             and identity["backend"] != "UNKNOWN"
+        )
+    if coding_suite:
+        return (
+            identity["backend"] == "CPU"
+            and isinstance(model, dict)
+            and set(model) == set(run["models"])
+            and not _identity_has_unknown(model)
         )
     model_keys = (
         ("model_id", "revision", "quantization", "sha256")
@@ -1361,7 +1386,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval", "report", "compare", "test"),
+        choices=("benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval",
+                 "benchmark-coding", "report", "compare", "test"),
     )
     parser.add_argument("--results", type=Path, default=Path("results"))
     parser.add_argument("--baseline", help="baseline run ID for offline compare")
@@ -1375,7 +1401,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"results path rejected: {exc}", file=sys.stderr)
         return 2
-    if args.command in {"benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval"}:
+    if args.command in {
+        "benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval", "benchmark-coding"
+    }:
         status = 0
         if args.command in {"benchmark", "benchmark-tools"}:
             try:
@@ -1399,15 +1427,27 @@ def main(argv: list[str] | None = None) -> int:
             status = max(status, decision_status)
             if args.command == "benchmark-decision":
                 return status
-        try:
-            from retrieval_benchmark import run_retrieval_suite
+        if args.command in {"benchmark", "benchmark-retrieval"}:
+            try:
+                from retrieval_benchmark import run_retrieval_suite
 
-            retrieval_summary = run_retrieval_suite(args.results)
-            retrieval_status = 0 if retrieval_summary["execution_status"] == "SUCCESS" else 2
+                retrieval_summary = run_retrieval_suite(args.results)
+                retrieval_status = 0 if retrieval_summary["execution_status"] == "SUCCESS" else 2
+            except Exception as exc:
+                print(f"retrieval suite failed to start: {exc}", file=sys.stderr)
+                retrieval_status = 2
+            status = max(status, retrieval_status)
+            if args.command == "benchmark-retrieval":
+                return status
+        try:
+            from coding_benchmark import run_coding_suite
+
+            coding_summary = run_coding_suite(args.results)
+            coding_status = 0 if coding_summary["execution_status"] == "SUCCESS" else 2
         except Exception as exc:
-            print(f"retrieval suite failed to start: {exc}", file=sys.stderr)
-            retrieval_status = 2
-        return max(status, retrieval_status)
+            print(f"coding suite failed to start: {exc}", file=sys.stderr)
+            coding_status = 2
+        return max(status, coding_status)
     try:
         latest_dir = _latest_run(args.results)
         if latest_dir is None:
@@ -1426,6 +1466,10 @@ def main(argv: list[str] | None = None) -> int:
             from retrieval_benchmark import render_retrieval_report
 
             report = render_retrieval_report(latest, details)
+        elif latest.get("suite_id") == "local-coding-reasoning-v1":
+            from coding_benchmark import render_coding_report
+
+            report = render_coding_report(latest, details)
         else:
             report = render_report(latest, details)
         try:

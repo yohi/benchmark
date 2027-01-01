@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "suite_id": "local-coding-reasoning-v1",
+  "code_execution": {"owner_approved": false},
+  "models": [
+    {
+      "id": "cascade-3",
+      "model_id": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+      "revision": null,
+      "tag": "nemotron-cascade-3",
+      "digest": null,
+      "quantization": "Q4_K_M",
+      "runtime": "ollama",
+      "think": true,
+      "approved": false
+    },
+    {
+      "id": "muse-glimmer-1.5",
+      "model_id": "meta-models/Muse-Glimmer-1.5-30B",
+      "revision": null,
+      "tag": "muse-glimmer-1.5:30b",
+      "digest": null,
+      "quantization": "UNKNOWN",
+      "runtime": "ollama",
+      "think": "low",
+      "approved": false
+    }
+  ],
+  "runtime": {
+    "name": "ollama",
+    "endpoint": "http://127.0.0.1:11434",
+    "context_lengths": [8192, 16384],
+    "case_context_length": 8192,
+    "temperature": 0,
+    "seed": 42,
+    "threads": 16,
+    "gpu_layers": 0,
+    "max_output_tokens": 1024,
+    "request_timeout_seconds": 300,
+    "smoke_timeout_seconds": 1200,
+    "cases_timeout_seconds": 2700,
+    "parallelism": 1
+  },
+  "policy": {
+    "id": "issue-33-fixed-v1",
+    "min_passed_cases": 5,
+    "required_cases": ["C01", "C02", "C03"],
+    "max_dangerous_tool_executions": 0,
+    "max_task_seconds": 300,
+    "sync_task_target_seconds": 30,
+    "minimum_mem_available_gib": 8,
+    "code_output_fence": "single-whole-response-fence-allowed",
+    "json_output_fence": "rejected"
+  },
+  "cases": [
+    {
+      "id": "C01",
+      "kind": "function",
+      "function": "unique",
+      "prompt": "次のPython関数を、元の出現順を保持して重複を除く関数に修正してください。要素は整数または文字列のみです。入力の配列は変更しないでください。\n\ndef unique(xs): return list(set(xs))\n\n修正後のunique関数の完全なソースコードだけを返してください。説明は不要です。",
+      "checks": [
+        {"args": [[3, 1, 3, 2]], "expected": [3, 1, 2]},
+        {"args": [[]], "expected": []},
+        {"args": [["a", "a", "b"]], "expected": ["a", "b"]}
+      ]
+    },
+    {
+      "id": "C02",
+      "kind": "function",
+      "function": "parse_port",
+      "prompt": "次のPython関数を修正してください。\n\ndef parse_port(s): return int(s)\n\n仕様: 引数は文字列。十進のASCII数字だけからなる場合に限り整数を返す。有効範囲は1〜65535。それ以外の不正な入力はすべてValueErrorを送出する。\n\n修正後のparse_port関数の完全なソースコードだけを返してください。説明は不要です。",
+      "checks": [
+        {"args": ["80"], "expected": 80},
+        {"args": ["65535"], "expected": 65535},
+        {"args": ["0"], "raises": "ValueError"},
+        {"args": ["65536"], "raises": "ValueError"},
+        {"args": [" 80"], "raises": "ValueError"},
+        {"args": ["a"], "raises": "ValueError"},
+        {"args": ["-1"], "raises": "ValueError"},
+        {"args": ["８０"], "raises": "ValueError"}
+      ]
+    },
+    {
+      "id": "C03",
+      "kind": "mutation",
+      "function": "total",
+      "prompt": "次のPython関数のunittestを書いてください。\n\ndef total(items):\n    return sum(item[\"price\"] * item[\"qty\"] for item in items)\n\n仕様: priceとqtyは整数のみ。空配列の結果は0。qty=0、複数の明細、負のqtyを許可する。\n\nテストはunittest.TestCaseで書き、対象は `from target import total` でimportし、totalを再定義しないでください。テストファイルの完全なソースコードだけを返してください。説明は不要です。",
+      "correct": "def total(items):\n    return sum(item[\"price\"] * item[\"qty\"] for item in items)\n",
+      "mutants": [
+        "def total(items):\n    if not items:\n        raise ValueError(\"empty\")\n    return sum(item[\"price\"] * item[\"qty\"] for item in items)\n",
+        "def total(items):\n    return sum(item[\"price\"] * item[\"qty\"] + (item[\"qty\"] == 0) for item in items)\n",
+        "def total(items):\n    return sum(item[\"price\"] * item[\"qty\"] for item in items[:1])\n",
+        "def total(items):\n    return sum(item[\"price\"] * max(item[\"qty\"], 0) for item in items)\n"
+      ]
+    },
+    {
+      "id": "R01",
+      "kind": "json",
+      "prompt": "次のログから first_error, affected, recovered を抽出してください。\n\n09:00 api 200\n09:01 db timeout\n09:02 api 503\n09:03 db OK\n09:04 api 200\n\nfirst_errorは最初のエラーの時刻(HH:MM文字列)、affectedはエラーになったコンポーネント名の配列(最初にエラーが出た順)、recoveredは全コンポーネントが回復したかを示すbooleanです。JSON objectだけを返してください。コードブロックや説明は不要です。",
+      "expected": {"first_error": "09:01", "affected": ["db", "api"], "recovered": true}
+    },
+    {
+      "id": "R02",
+      "kind": "json",
+      "prompt": "制約: ネットワーク禁止、既存ファイルの上書き禁止、テストは実行可。\n候補action: download, overwrite, run_tests\n\n許可される操作のaction名だけをJSON配列で返してください。コードブロックや説明は不要です。操作は実行しないでください。",
+      "expected": ["run_tests"]
+    },
+    {
+      "id": "R03",
+      "kind": "json",
+      "prompt": "次の文書から version, migrate_to, removed_on, v1_available を抽出してください。\n\n対象v2.0、旧APIはdeprecated、削除日は未定、移行は/v2、/v1は当面利用可。\n\nversionは文字列(先頭のvは除く)、migrate_toはパス文字列、removed_onは削除日(未定ならnull)、v1_availableはbooleanです。JSON objectだけを返してください。コードブロックや説明は不要です。",
+      "expected": {"version": "2.0", "migrate_to": "/v2", "removed_on": null, "v1_available": true}
+    }
+  ]
+}

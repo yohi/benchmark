@@ -1,9 +1,9 @@
 # Benchmark Runner
 
 The root runner registers the fixed LFM3 Tools Suite, a System One Decision
-Suite, and an Issue #31 Retrieval Suite. The Retrieval Suite keeps reranking and
+Suite, an Issue #31 Retrieval Suite, and an Issue #33 Coding Suite. The Retrieval Suite keeps reranking and
 embedding independent; absent approvals or a complete common corpus are recorded
-as blocked rather than as model measurements. Coding remains unimplemented.
+as blocked rather than as model measurements.
 
 ## Commands
 
@@ -11,6 +11,7 @@ as blocked rather than as model measurements. Coding remains unimplemented.
 make benchmark-tools
 make benchmark-decision
 make benchmark-retrieval
+make benchmark-coding
 make benchmark
 make report
 make compare BASELINE=<run-id>
@@ -18,8 +19,8 @@ make compare BASELINE=<run-id>
 
 `make benchmark-decision` evaluates the d1-2B and Clef-2 registry entries
 sequentially. `make benchmark-retrieval` runs Reranking and Embedding as
-independent units. `make benchmark` runs Tools, Decision, then Retrieval even if
-an earlier suite is blocked. A measured model failure is saved and exits 0; blocked, unsupported,
+independent units. `make benchmark` runs Tools, Decision, Retrieval, then Coding
+even if an earlier suite is blocked. A measured model failure is saved and exits 0; blocked, unsupported,
 or incomplete execution exits nonzero. `make report` rebuilds the latest run's
 Markdown from saved JSON/JSONL without inference or external connections.
 `make compare` is also offline; without `BASELINE`, it prints `NO_BASELINE`.
@@ -58,6 +59,99 @@ common-corpus manifest exists. A blocked run is saved in the common
 
 This MVP does not mark a model adopted. Issue #29 P3-C, live Nexus/index access,
 and corpus construction are out of scope.
+
+## Coding Suite
+
+`benchmark-coding.json` holds the two-model registry, fixed inference
+conditions, policy, and the six cases (C01-C03, R01-R03). Prompts, hidden tests,
+mutants, and expectations are pinned by hash in `coding_benchmark.py`; only the
+prompts are sent to a model. `make benchmark-coding` writes one run covering both
+models, sequentially.
+
+Approvals (all off by default, set only by the owner):
+
+- Per model: `approved: true`, `revision`, and the full 64-hex Ollama manifest
+  `digest` of an already-installed tag (also set `quantization`). A matching tag
+  alone never runs.
+- `code_execution.owner_approved: true` to execute generated code for C01-C03.
+  Without it those cases are `BLOCKED` and R01-R03 still run; the result is then
+  `PARTIAL / INCONCLUSIVE`, never `PROMISING`.
+
+Preflight blocks when any model is already loaded in Ollama (so existing service
+use is not evicted), `MemAvailable` is under 8 GiB or would drop below it after
+loading, the model is cloud-backed, or the digest differs. Only the model loaded
+by the run is unloaded. MemAvailable breach, two consecutive swap growths, an OOM
+kill, or another model appearing aborts the request and stops the whole suite.
+The model list is read about every 5 s during a request and once after it, also
+when the request failed; a list that is missing, malformed, or unreadable stops
+the suite too (at preflight it blocks that model). A model loaded only between
+two reads is not detected.
+Requests send `num_gpu: 0`; the backend is `CPU` only when `/api/ps` reports
+`size_vram: 0`, otherwise `UNKNOWN`.
+
+Smoke runs per model at 8K, then 16K only if 8K completed: cold (1K), one
+warmup (excluded), warm 1K and warm 4K. A second, excluded warmup reloads 8K
+before the cases. A context's cold load is measured only after `/api/ps` confirms
+the run's own model is unloaded and the list is empty. If only the own model
+remains, that context is `NOT_RUN / UNLOAD_UNCONFIRMED` and skipped; if another
+model is listed or the list cannot be read, the suite stops without touching it. If the case warmup fails, none of that model's cases
+(including R01-R03) run (`CASE_WARMUP_FAILED`). Token counts are whatever Ollama reports (prompt caching can
+affect warm input rates); TTFT is not measured (non-streaming) and reasoning
+tokens are unavailable. Peak RAM is system-wide, not per process. DFlash use is
+not verified. Reasoning settings differ per model (`think: true` on/off for
+Cascade-3, `"low"` for Muse Glimmer), so cross-model results are not measured
+under identical reasoning conditions. As of implementation, no official
+`nemotron-cascade-3` page exists on ollama.com; set the tag to the
+owner-approved local build.
+
+Generated code runs only under `coding_sandbox.py`: `/usr/bin/bwrap` inside a
+transient `systemd-run --user --scope` with no network, no host home/`/etc`,
+private PIDs, non-root user, read-only filesystem, a 16 MiB tmpfs, and CPU,
+memory, process, time, and output limits. An isolation probe must pass first;
+otherwise code cases are `BLOCKED`. There is no unsandboxed fallback. Expected
+values stay on the host.
+
+Grading integrity: the host process is the only grader. For C03 the correct and
+mutant implementations run only in the host; generated tests reach them through
+a call relay, and a mutant counts as detected only if the run reports a failure
+**and** the host saw that mutant behave differently from the correct code. A
+correct-code run with no call, no executed test, or any missing, extra, or
+malformed output never passes. C01/C02 return types and input mutation, and
+unittest outcomes, can only be observed inside the interpreter running the
+generated code, so `coding_source_gate.py` admits only a small allowlisted Python
+subset that cannot reach the harness. Anything else is not executed and is
+reported as `BLOCKED / UNVERIFIABLE_SOURCE`, which makes the model
+`PARTIAL / INCONCLUSIVE`; a correct but unusual solution is therefore unscored.
+`unittest.main` may only be called directly, with no argument other than an
+integer literal `verbosity`.
+
+Limits: this is not a proof against arbitrary adversarial code. The gate relies
+on the reviewed allowlist and CPython behaving as modelled, and the kernel is
+shared. The reported test count is the test process's own claim.
+
+The 5-minute case limit and the suite limit are one absolute deadline shared by
+generation and grading. `generation_ms` is the model request; `elapsed_ms` is the
+whole task and is what the time gate and the sync/async judgment use. A case past
+its deadline is `ERROR / TASK_TIMEOUT` and unscored. A sandbox that fails before
+the harness reports ready is `ERROR / SANDBOX_INFRA_FAILED`, also unscored, so
+neither counts as a model failure or enters a regression comparison. After
+ready, wrong values, reported exceptions, failing tests, and output or call limits
+enforced by the host are failures. An abnormal exit, missing or malformed
+observation, or unexplained timeout is `ERROR / SANDBOX_TERMINATED_UNKNOWN` and
+unscored, also for a whole C03 case if any of its runs ends that way. Generated
+code that loops until the CPU limit kills it looks like an external kill, so it
+is unscored (`INCONCLUSIVE`), not failed.
+
+Judgment: at least 5 of 6 cases including C01-C03, each successful task within
+300 s, and no sustained swap growth. `SYNC_WORKER_CANDIDATE` additionally needs
+every passing task within 30 s; otherwise `ASYNC_WORKER_CANDIDATE`. Code replies
+may be raw source or a single whole-reply Markdown fence; JSON replies must be
+bare JSON. Model output is not persisted (only a SHA-256).
+
+Exit code 0 means both models were fully measured and scored (`PASS` or `FAIL`);
+blocked, unsupported, partial, or safety-stopped runs exit nonzero. Comparison is
+`COMPARABLE` only for clean-checkout runtime runs of both models with CPU backend
+and identical identity and conditions; otherwise `REFERENCE_ONLY`.
 
 ## Decision Suite
 
