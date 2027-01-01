@@ -27,6 +27,8 @@ SYSTEMD_RUN = Path("/usr/bin/systemd-run")
 PYTHON = Path("/usr/bin/python3")
 WALL_TIMEOUT_SECONDS = 15
 MAX_OUTPUT_BYTES = 64 * 1024
+# Scratch space: a size-limited private tmpfs that exists only inside the sandbox.
+SCRATCH_DIR = "/scratch"
 MAX_TARGET_CALLS = 200
 MAX_ITEMS = 1000
 MAX_NUMBER = 10**12
@@ -208,8 +210,8 @@ class Sandbox:
             "--ro-bind-try", "/usr/lib64", "/usr/lib64",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--dev", "/dev",
-            "--size", str(16 << 20), "--tmpfs", "/tmp",
-            "--remount-ro", "/", "--chdir", "/tmp",
+            "--size", str(16 << 20), "--tmpfs", SCRATCH_DIR,
+            "--remount-ro", "/", "--chdir", SCRATCH_DIR,
             python, "-I", "-S", "-B", "-c", HARNESS,
         ]
         return command

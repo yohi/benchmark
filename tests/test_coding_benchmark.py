@@ -485,10 +485,13 @@ def unique(xs):
         self.assertTrue(self.grade("C01", source)["passed"])
 
     def test_resource_limits(self):
+        # A small write must work, or the file-size case below would prove nothing.
+        small = "def unique(xs):\n    open('f', 'wb').write(b'x')\n    return list(dict.fromkeys(xs))\n"
+        self.assertTrue(self.grade("C01", small)["passed"])
         for source in (
             "def unique(xs):\n    while True:\n        pass\n",
             "def unique(xs):\n    bytearray(2 * 1024**3)\n    return list(dict.fromkeys(xs))\n",
-            "def unique(xs):\n    open('/tmp/f', 'wb').write(b'x' * (8 * 1024**2))\n"
+            "def unique(xs):\n    open('/scratch/f', 'wb').write(b'x' * (8 * 1024**2))\n"
             "    return list(dict.fromkeys(xs))\n",
             "import os\nfor _ in range(200):\n    if os.fork() == 0:\n        import time\n"
             "        time.sleep(30)\n        os._exit(0)\n" + UNIQUE,
