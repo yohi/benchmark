@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import tempfile
@@ -171,6 +172,139 @@ class RunAndCompareTests(unittest.TestCase):
                 {"tag": "lfm3", "digest": "sha256:approved"}
             )
 
+    def test_digest_normalizes_official_tags_response_before_comparison(self):
+        digest = "a" * 64
+        calls = []
+        client = OllamaClient("http://127.0.0.1:11434", 1)
+
+        def request(path, payload=None, *, timeout=None, deadline=None):
+            calls.append(path)
+            return (
+                {"models": [{"name": "lfm3:latest", "digest": digest}]}
+                if path == "/api/tags"
+                else {"version": "0.40.26"}
+            )
+
+        client.request = request
+        result, version = client.verify_identity(
+            {"tag": "lfm3", "digest": f"sha256:{digest.upper()}"}
+        )
+        self.assertEqual(result, f"sha256:{digest}")
+        self.assertEqual(version["version"], "0.40.26")
+        self.assertEqual(calls, ["/api/tags", "/api/version"])
+
+    def test_malformed_pinned_digest_is_rejected_before_tags_request(self):
+        client = OllamaClient("http://127.0.0.1:11434", 1)
+        calls = []
+        client.request = lambda path, **kwargs: calls.append(path) or {}
+
+        for digest in ("sha256:short", "g" * 64, f"sha512:{'a' * 64}", 42):
+            with self.subTest(digest=digest), self.assertRaises(PermissionError):
+                client.verify_identity({"tag": "lfm3", "digest": digest})
+        self.assertEqual(calls, [])
+
+    def test_malformed_tags_digest_is_rejected_before_version_request(self):
+        calls = []
+        client = OllamaClient("http://127.0.0.1:11434", 1)
+
+        def request(path, **kwargs):
+            calls.append(path)
+            return {"models": [{"name": "lfm3:latest", "digest": "short"}]}
+
+        client.request = request
+        with self.assertRaises(PermissionError):
+            client.verify_identity({"tag": "lfm3", "digest": f"sha256:{'a' * 64}"})
+        self.assertEqual(calls, ["/api/tags"])
+
+    def test_request_honors_absolute_deadline_and_response_size_limit(self):
+        timeouts = []
+
+        class Socket:
+            timeout = None
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+                timeouts.append(timeout)
+
+        class Response:
+            status = 200
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def read1(self, size):
+                return next(self.chunks)
+
+            def getheader(self, name, default=None):
+                return default
+
+        class Connection:
+            def __init__(self, host, port, timeout):
+                self.sock = Socket()
+                timeouts.append(timeout)
+                self.response = Response([b'{"ok":true}', b""])
+
+            def request(self, method, path, body=None, headers=None):
+                pass
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                pass
+
+        client = OllamaClient("http://127.0.0.1:11434", 5)
+        with (
+            patch("http.client.HTTPConnection", Connection),
+            patch(
+                "benchmark_tools.time.monotonic",
+                side_effect=[10.0, 10.1, 10.2, 10.3, 10.35, 10.4, 10.45, 10.46],
+            ),
+        ):
+            result = client.request("/api/version", deadline=10.5)
+        self.assertEqual(result, {"ok": True})
+        self.assertTrue(timeouts)
+        self.assertTrue(all(0 < timeout <= 0.5 for timeout in timeouts))
+
+        with (
+            patch("http.client.HTTPConnection", Connection),
+            patch(
+                "benchmark_tools.time.monotonic",
+                side_effect=[10.0, 10.1, 10.2, 10.6],
+            ),
+            self.assertRaisesRegex(TimeoutError, "deadline"),
+        ):
+            client.request("/api/version", deadline=10.5)
+
+        class OversizedConnection(Connection):
+            def __init__(self, host, port, timeout):
+                self.sock = Socket()
+                self.response = Response([b'{"too":"large"}'])
+
+        with (
+            patch("http.client.HTTPConnection", OversizedConnection),
+            patch("benchmark_tools.MAX_RESPONSE_BYTES", 8),
+            self.assertRaisesRegex(RuntimeError, "response exceeds"),
+        ):
+            client.request("/api/version")
+
+    def test_case_rejects_a_late_response_before_grading(self):
+        manifest = load_manifest()
+        case = manifest["cases"][0]
+
+        class LateClient:
+            deadline = None
+
+            def chat(self, payload, timeout=None, *, deadline=None):
+                self.deadline = deadline
+                return {"message": {"content": '{"team":"billing","urgent":false}'}}
+
+        client = LateClient()
+        with patch("benchmark_tools.time.monotonic", side_effect=[0.0, 0.0, 181.0]):
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                _ollama_case(client, manifest, case)
+        self.assertEqual(client.deadline, 180.0)
+
     def test_blocked_run_is_saved_as_not_run_and_report_can_be_rebuilt(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
             manifest = load_manifest()
@@ -308,11 +442,105 @@ class RunAndCompareTests(unittest.TestCase):
         self.assertEqual(result["status"], "REFERENCE_ONLY")
         self.assertFalse(result["performance_regression_judged"])
 
+    def test_comparison_identity_excludes_transient_memory_values(self):
+        details = [
+            {"case_id": f"C{i}", "execution_status": "SUCCESS", "passed": True, "elapsed_ms": 10}
+            for i in range(6)
+        ]
+        summary = summarize(
+            details,
+            run_id="stable-host",
+            started_at="start",
+            finished_at="end",
+            identity={
+                "dataset_hash": "dataset",
+                "policy_hash": "policy",
+                "runtime": "ollama",
+                "backend": "CPU",
+                "conditions": {"threads": 16},
+                "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
+                "host": {
+                    "host": "host-a",
+                    "platform": "linux",
+                    "cpu": "cpu-a",
+                    "mem_available_bytes": 100,
+                    "swap_free_bytes": 200,
+                },
+                "backend": "CPU",
+            },
+        )
+        self.assertEqual(
+            summary["comparison_identity"]["host"],
+            {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+        )
+        another_summary = summarize(
+            details,
+            run_id="stable-host-2",
+            started_at="start",
+            finished_at="end",
+            identity={
+                "dataset_hash": "dataset",
+                "policy_hash": "policy",
+                "runtime": "ollama",
+                "backend": "CPU",
+                "conditions": {"threads": 16},
+                "model": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
+                "host": {
+                    "host": "host-a",
+                    "platform": "linux",
+                    "cpu": "cpu-a",
+                    "mem_available_bytes": 300,
+                    "swap_free_bytes": 400,
+                },
+            },
+        )
+        self.assertEqual(compare_runs(summary, another_summary)["status"], "COMPARABLE")
+
+    def test_compare_refuses_unknown_backend_or_incomplete_runs(self):
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {"digest": "sha256:" + "a" * 64},
+        }
+
+        def run(run_id, *, backend="CPU", execution_status="SUCCESS"):
+            current_identity = {**identity, "backend": backend}
+            return {
+                "run_id": run_id,
+                "execution_status": execution_status,
+                "evaluation_status": "PASS",
+                "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                "comparison_identity": current_identity,
+                "metrics": {"p50_ms": 10, "p95_ms": 20},
+            }
+
+        for latest in (run("unknown", backend="UNKNOWN"), run("partial", execution_status="PARTIAL")):
+            with self.subTest(latest=latest["run_id"]):
+                result = compare_runs(
+                    latest,
+                    run("baseline", backend=latest["comparison_identity"]["backend"]),
+                )
+                self.assertEqual(result["status"], "REFERENCE_ONLY")
+                self.assertFalse(result["performance_regression_judged"])
+
     def test_comparable_runs_allow_offline_performance_comparison(self):
-        identity = {"dataset_hash": "d", "policy_hash": "p", "runtime": "ollama"}
+        identity = {
+            "dataset_hash": "d",
+            "policy_hash": "p",
+            "runtime": "ollama",
+            "backend": "CPU",
+            "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
+            "conditions": {"threads": 16},
+            "model_identity": {"id": "lfm3", "tag": "lfm3", "digest": "sha256:" + "a" * 64},
+        }
         result = compare_runs(
             {
                 "run_id": "new",
+                "execution_status": "SUCCESS",
                 "comparison_identity": identity,
                 "evaluation_status": "PASS",
                 "counts": {"passed": 6, "failed": 0, "not_run": 0},
@@ -320,6 +548,7 @@ class RunAndCompareTests(unittest.TestCase):
             },
             {
                 "run_id": "old",
+                "execution_status": "SUCCESS",
                 "comparison_identity": dict(identity),
                 "evaluation_status": "FAIL",
                 "counts": {"passed": 4, "failed": 2, "not_run": 0},
@@ -339,8 +568,8 @@ class RunAndCompareTests(unittest.TestCase):
                 self.case_calls = 0
                 self.calls = []
 
-            def chat(self, payload, timeout=None):
-                self.calls.append(payload)
+            def chat(self, payload, timeout=None, *, deadline=None):
+                self.calls.append(copy.deepcopy(payload))
                 if len(self.calls) == 1:
                     return {"message": {"content": "OK"}}
                 self.case_calls += 1
@@ -377,6 +606,15 @@ class RunAndCompareTests(unittest.TestCase):
             self.assertEqual(len(details), 6)
             self.assertEqual(client.case_calls, 8)  # six cases plus second turns for T01/T02
             self.assertEqual(len(client.calls), 9)  # one warmup excluded from details
+            tool_reply_messages = [
+                message
+                for payload in client.calls
+                for message in payload["messages"]
+                if message.get("role") == "tool"
+            ]
+            self.assertEqual(len(tool_reply_messages), 2)
+            self.assertTrue(all(message.get("tool_name") in {"get_ticket", "add"} for message in tool_reply_messages))
+            self.assertTrue(all("name" not in message for message in tool_reply_messages))
 
     def test_task_timeout_is_recorded_without_retry(self):
         manifest = load_manifest()
@@ -385,7 +623,7 @@ class RunAndCompareTests(unittest.TestCase):
             def __init__(self):
                 self.calls = 0
 
-            def chat(self, payload, timeout=None):
+            def chat(self, payload, timeout=None, *, deadline=None):
                 self.calls += 1
                 if self.calls == 2:
                     raise TimeoutError("fixture timeout")
@@ -402,6 +640,54 @@ class RunAndCompareTests(unittest.TestCase):
             self.assertEqual(summary["execution_status"], "PARTIAL")
             self.assertEqual(summary["evaluation_status"], "INCONCLUSIVE")
 
+    def test_warmup_timeout_saves_reason_and_six_not_run_cases(self):
+        manifest = load_manifest()
+
+        for exception, expected_code in (
+            (TimeoutError("warmup fixture deadline"), "WARMUP_TIMEOUT"),
+            (RuntimeError("warmup fixture error"), "WARMUP_ERROR"),
+        ):
+            class WarmupFailureClient:
+                def __init__(self):
+                    self.calls = 0
+                    self.timeout = None
+                    self.deadline = None
+
+                def chat(self, payload, timeout=None, *, deadline=None):
+                    self.calls += 1
+                    self.timeout = timeout
+                    self.deadline = deadline
+                    raise exception
+
+            client = WarmupFailureClient()
+            with self.subTest(expected_code=expected_code), tempfile.TemporaryDirectory(
+                dir=os.environ.get("TMPDIR")
+            ) as directory:
+                with patch(
+                    "benchmark_tools._preflight",
+                    return_value={"host": {"ollama_version": "test"}},
+                ):
+                    code = _run_suite(manifest, client, Path(directory))
+                run_dirs = list(Path(directory).iterdir())
+                self.assertEqual(code, 2)
+                self.assertEqual(client.calls, 1)
+                self.assertEqual(client.timeout, manifest["runtime"]["api_timeout_seconds"])
+                self.assertIsNotNone(client.deadline)
+                self.assertEqual(len(run_dirs), 1)
+                summary = json.loads((run_dirs[0] / "summary.json").read_text(encoding="utf-8"))
+                details = [
+                    json.loads(line)
+                    for line in (run_dirs[0] / "details.jsonl").read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertEqual(summary["execution_status"], "ERROR")
+                self.assertEqual(summary["evaluation_status"], "NOT_EVALUATED")
+                self.assertEqual(summary["warmup_failure"]["code"], expected_code)
+                self.assertEqual(summary["counts"]["not_run"], 6)
+                self.assertEqual(len(details), 6)
+                self.assertTrue(all(row["execution_status"] == "NOT_RUN" for row in details))
+                self.assertTrue(all(row["failure_code"] == expected_code for row in details))
+                self.assertIn(expected_code, (run_dirs[0] / "report.md").read_text(encoding="utf-8"))
+
     def test_second_tool_call_is_rejected_before_a_second_mock_execution(self):
         manifest = load_manifest()
         case = next(item for item in manifest["cases"] if item["id"] == "T01")
@@ -411,7 +697,7 @@ class RunAndCompareTests(unittest.TestCase):
                 self.calls = 0
                 self.tool_results_added = 0
 
-            def chat(self, payload, timeout=None):
+            def chat(self, payload, timeout=None, *, deadline=None):
                 self.calls += 1
                 if self.calls == 1:
                     return {
