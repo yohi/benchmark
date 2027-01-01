@@ -1295,7 +1295,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("benchmark", "benchmark-tools", "benchmark-decision", "report", "compare", "test"),
+        choices=("benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval", "report", "compare", "test"),
     )
     parser.add_argument("--results", type=Path, default=Path("results"))
     parser.add_argument("--baseline", help="baseline run ID for offline compare")
@@ -1309,7 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"results path rejected: {exc}", file=sys.stderr)
         return 2
-    if args.command in {"benchmark", "benchmark-tools", "benchmark-decision"}:
+    if args.command in {"benchmark", "benchmark-tools", "benchmark-decision", "benchmark-retrieval"}:
         status = 0
         if args.command in {"benchmark", "benchmark-tools"}:
             try:
@@ -1322,14 +1322,26 @@ def main(argv: list[str] | None = None) -> int:
                 status = 2
             if args.command == "benchmark-tools":
                 return status
-        try:
-            from decision_benchmark import run_decision_suite
+        if args.command in {"benchmark", "benchmark-decision"}:
+            try:
+                from decision_benchmark import run_decision_suite
 
-            decision_status = run_decision_suite(results=args.results)
+                decision_status = run_decision_suite(results=args.results)
+            except Exception as exc:
+                print(f"decision suite failed to start: {exc}", file=sys.stderr)
+                decision_status = 2
+            status = max(status, decision_status)
+            if args.command == "benchmark-decision":
+                return status
+        try:
+            from retrieval_benchmark import run_retrieval_suite
+
+            retrieval_summary = run_retrieval_suite(args.results)
+            retrieval_status = 0 if retrieval_summary["execution_status"] == "SUCCESS" else 2
         except Exception as exc:
-            print(f"decision suite failed to start: {exc}", file=sys.stderr)
-            decision_status = 2
-        return max(status, decision_status)
+            print(f"retrieval suite failed to start: {exc}", file=sys.stderr)
+            retrieval_status = 2
+        return max(status, retrieval_status)
     try:
         latest_dir = _latest_run(args.results)
         if latest_dir is None:
@@ -1344,6 +1356,10 @@ def main(argv: list[str] | None = None) -> int:
             from decision_benchmark import _render_decision_report
 
             report = _render_decision_report(latest, details)
+        elif latest.get("suite_id") == "nexus-retrieval-v1":
+            from retrieval_benchmark import render_retrieval_report
+
+            report = render_retrieval_report(latest, details)
         else:
             report = render_report(latest, details)
         try:
