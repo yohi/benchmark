@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -14,6 +16,33 @@ import retrieval_benchmark
 # The committed default registry. benchmark-retrieval.json may carry local,
 # owner-approved pins, so tests that need "nothing approved" read this instead.
 UNAPPROVED_REGISTRY = Path(__file__).with_name("fixtures") / "benchmark-retrieval.unapproved.json"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REGISTRY_NAME = "benchmark-retrieval.json"
+
+
+def run_git(root, *args):
+    # Inherited GIT_* variables could point Git at another repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_CEILING_DIRECTORIES"] = str(Path(root).resolve().parent)
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, env=env, timeout=30
+    ).stdout
+
+
+def assert_committed_registry_unapproved(root):
+    """Reject owner approvals in the registry blobs at HEAD and in the index."""
+    for label, spec in (("HEAD", f"HEAD:{REGISTRY_NAME}"), ("index", f":{REGISTRY_NAME}")):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, REGISTRY_NAME)
+            path.write_bytes(run_git(root, "cat-file", "blob", spec))
+            # load_registry already rejects identity pins on unapproved entries.
+            config = retrieval_benchmark.load_registry(path)
+        models = [model["id"] for model in config["models"] if model["approved"]]
+        corpus = config["corpus"]["owner_approved_complete"]
+        if models or corpus:
+            raise AssertionError(
+                f"{label} {REGISTRY_NAME} carries owner approval: models={models}, corpus={corpus}"
+            )
 
 
 def make_manifest(source_revision, chunks):
@@ -1543,6 +1572,113 @@ class FixedWorkloadTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.load(capture)
+
+class CommittedRegistryTests(unittest.TestCase):
+    """The registry tracked by Git must not carry owner approvals or identity pins.
+
+    Local, unstaged approvals in the working tree are allowed and never read.
+    """
+
+    def test_committed_default_registry_stays_unapproved(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("UNVERIFIED: no Git metadata, committed registry was not checked")
+        assert_committed_registry_unapproved(REPO_ROOT)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+
+    def registry(self):
+        return json.loads(UNAPPROVED_REGISTRY.read_text(encoding="utf-8"))
+
+    def approved_registry(self):
+        config = self.registry()
+        model = next(m for m in config["models"] if m["id"] == "bge-m3")
+        model.update(approved=True, tag="bge-m3", digest="sha256:" + "a" * 64)
+        return config
+
+    def write(self, config):
+        (self.repo / REGISTRY_NAME).write_text(json.dumps(config), encoding="utf-8")
+
+    def stage(self, config):
+        self.write(config)
+        run_git(self.repo, "add", REGISTRY_NAME)
+
+    def commit(self, config):
+        self.stage(config)
+        run_git(
+            self.repo,
+            "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "commit", "-q", "-m", "synthetic",
+        )
+
+    def init_repo(self):
+        run_git(self.repo, "init", "-q")
+        self.commit(self.registry())
+
+    def test_unstaged_local_approval_does_not_change_the_result(self):
+        self.init_repo()
+        self.write(self.approved_registry())
+
+        assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_approval_is_rejected(self):
+        self.init_repo()
+        self.commit(self.approved_registry())
+
+        with self.assertRaisesRegex(AssertionError, "HEAD"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_staged_approval_is_rejected(self):
+        self.init_repo()
+        self.stage(self.approved_registry())
+
+        with self.assertRaisesRegex(AssertionError, "index"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_approval_is_rejected_even_with_a_staged_revert(self):
+        self.init_repo()
+        self.commit(self.approved_registry())
+        self.stage(self.registry())
+
+        with self.assertRaisesRegex(AssertionError, "HEAD"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_identity_pin_without_approval_is_rejected(self):
+        self.init_repo()
+        config = self.registry()
+        config["models"][0]["sha256"] = "a" * 64
+        self.commit(config)
+
+        with self.assertRaisesRegex(ValueError, "must not pin"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_corpus_approval_is_rejected(self):
+        self.init_repo()
+        config = self.registry()
+        config["corpus"] = {
+            "manifest_path": "manifest.json",
+            "manifest_sha256": "b" * 64,
+            "owner_approved_complete": True,
+        }
+        self.commit(config)
+
+        with self.assertRaisesRegex(AssertionError, "corpus=True"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_missing_git_metadata_is_reported_as_unverified(self):
+        with patch(f"{__name__}.REPO_ROOT", self.repo):
+            with self.assertRaisesRegex(unittest.SkipTest, "UNVERIFIED"):
+                self.test_committed_default_registry_stays_unapproved()
+
+    def test_broken_git_metadata_fails_instead_of_skipping(self):
+        (self.repo / ".git").mkdir()
+
+        with patch(f"{__name__}.REPO_ROOT", self.repo):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.test_committed_default_registry_stays_unapproved()
 
 
 if __name__ == "__main__":
