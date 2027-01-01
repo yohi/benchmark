@@ -547,7 +547,7 @@ def _verify_model(model: dict[str, Any], runtime: dict[str, Any]) -> dict[str, A
     version = "\n".join(
         output for output in (version_result.stdout, version_result.stderr) if output
     )
-    build_match = re.search(r"\bb(\d{4,})\b", version)
+    build_match = re.search(r"\b(?:b|build\s+)(\d{4,})\b", version)
     if not build_match:
         raise PermissionError("llama-server build identity is unknown")
     build = int(build_match.group(1))

@@ -608,7 +608,11 @@ class DecisionContractTests(unittest.TestCase):
         model["revision"] = "fixture-revision"
         model["approved"] = True
         binary = Path(temporary_directory) / "llama-server"
-        binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13377\\n'\n", encoding="utf-8")
+        binary.write_text(
+            "#!/bin/sh\n"
+            "printf 'version: 0.0.0 (build 13377, commit fixture)\\n' >&2\n",
+            encoding="utf-8",
+        )
         binary.chmod(0o700)
         config["runtime"]["server_binary"] = str(binary)
         config["runtime"]["server_binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -633,7 +637,13 @@ class DecisionContractTests(unittest.TestCase):
             config = self._approved_fixture_config(temporary_directory)
             with patch(
                 "decision_benchmark.subprocess.run",
-                return_value=SimpleNamespace(stdout="", stderr="llama.cpp b13377\n"),
+                return_value=SimpleNamespace(
+                    stdout="",
+                    stderr=(
+                        "version: 0.0.0 (build 13377, commit fixture)\n"
+                        "built with fixture compiler for fixture target\n"
+                    ),
+                ),
             ):
                 verified = _verify_model(config["models"][0], config["runtime"])
             self.assertEqual(verified["build"], 13377)
@@ -683,8 +693,10 @@ class DecisionContractTests(unittest.TestCase):
                 patch("decision_benchmark.subprocess.Popen") as popen,
                 patch("decision_benchmark._reserve_port", return_value=8123),
             ):
-                version_probe.return_value.stdout = "llama.cpp b13377\n"
-                version_probe.return_value.stderr = ""
+                version_probe.return_value.stdout = ""
+                version_probe.return_value.stderr = (
+                    "version: 0.0.0 (build 13377, commit fixture)\n"
+                )
                 verified = _verify_model(model, config["runtime"])
                 _start_server(model, config, verified)
             command = popen.call_args.args[0]
