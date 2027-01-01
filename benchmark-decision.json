@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "suite_id": "systemone-decision-v1",
+  "datasets": {
+    "smoke": {
+      "path": "ollama-systemone/datasets/smoke.jsonl",
+      "sha256": "8e0c87cbfe6b913291e19c3dc6c1fdb9b9ce22555de17f9719179277b4f99744",
+      "requests": 3,
+      "decisions": 6
+    },
+    "golden": {
+      "path": "ollama-systemone/datasets/engineering-routing-golden.jsonl",
+      "sha256": "aba15b6e4cc60a5c9d8cf7672fb58baa420b097cb62a51817ee0b8ffa65cb8e5",
+      "requests": 50,
+      "decisions": 50
+    }
+  },
+  "runtime": {
+    "name": "llama.cpp",
+    "server_binary": null,
+    "host": "127.0.0.1",
+    "port": 0,
+    "threads": 16,
+    "context_length": 8192,
+    "batch_size": 8192,
+    "ubatch_size": 8192,
+    "temperature": "NOT_APPLICABLE",
+    "seed": "NOT_APPLICABLE",
+    "parallelism": 1,
+    "request_timeout_seconds": 120,
+    "model_load_deadline_seconds": 900,
+    "smoke_deadline_seconds": 900,
+    "golden_deadline_seconds": 1800,
+    "max_response_bytes": 1048576,
+    "minimum_mem_available_bytes": 8589934592
+  },
+  "policy": {
+    "id": "issue-30-decision-gates-v1",
+    "smoke_required_correct": 6,
+    "smoke_warm_p50_max_ms": 3000,
+    "golden_thresholds": [0.5, 0.6, 0.7, 0.8, 0.9],
+    "golden_min_coverage": 0.85,
+    "golden_required_accepted_errors": 0,
+    "golden_max_duration_seconds": 1800
+  },
+  "models": [
+    {
+      "id": "liquidai-d1-2b",
+      "model_id": "LiquidAI/d1-2B",
+      "repository": "LiquidAI/d1-2B-GGUF",
+      "revision": null,
+      "quantization": "Q8_0",
+      "model_file": "d1-2B-Q8_0.gguf",
+      "model_path": null,
+      "sha256": null,
+      "mmproj_file": null,
+      "mmproj_path": null,
+      "mmproj_sha256": null,
+      "mmproj_required": false,
+      "minimum_runtime_build": 13377,
+      "approved": false
+    },
+    {
+      "id": "cloudflare-clef-2",
+      "model_id": "Cloudflare/clef-2",
+      "repository": "ggml-org/Clef-2-GGUF",
+      "revision": null,
+      "quantization": "Q4_K_M",
+      "model_file": "Clef-2-Q4_K_M.gguf",
+      "model_path": null,
+      "sha256": null,
+      "mmproj_file": "mmproj-Clef-2-Q8_0.gguf",
+      "mmproj_path": null,
+      "mmproj_sha256": null,
+      "mmproj_required": true,
+      "minimum_runtime_build": 13363,
+      "approved": false
+    }
+  ]
+}

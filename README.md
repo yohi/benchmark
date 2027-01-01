@@ -1,22 +1,27 @@
 # Benchmark Runner
 
-The root runner currently registers only the fixed LFM3 Tools Suite. It does
-not mark Decision, Retrieval, or Coding suites as run or passed. Existing
-`ollama-systemone/` and `fine-tuning/` workflows remain independent.
+The root runner registers the fixed LFM3 Tools Suite and a System One Decision
+Suite. Retrieval and Coding remain unimplemented and are not marked as run or
+passed. The Decision Suite reuses the existing System One scoring rules while
+keeping its smoke/golden gates separate from the Tools Suite's six cases.
 
 ## Commands
 
 ```bash
 make benchmark-tools
+make benchmark-decision
 make benchmark
 make report
 make compare BASELINE=<run-id>
 ```
 
-`make benchmark` runs the implemented Tools Suite only. `make report` rebuilds
-the latest run's Markdown from saved JSON/JSONL without contacting Ollama.
+`make benchmark-decision` evaluates the d1-2B and Clef-2 registry entries
+sequentially. `make benchmark` runs Tools, then Decision even if one suite is
+blocked. A measured model failure is saved and exits 0; blocked, unsupported,
+or incomplete execution exits nonzero. `make report` rebuilds the latest run's
+Markdown from saved JSON/JSONL without inference or external connections.
 `make compare` is also offline; without `BASELINE`, it prints `NO_BASELINE`.
-Different dataset, policy, model identity, runtime, backend, host, or run
+Different suite, dataset, policy, model identity, runtime, backend, host, or run
 conditions are reported as reference-only rather than called a regression.
 
 ## Configuration and safety
@@ -32,6 +37,38 @@ The runner never downloads a model, changes/restarts Ollama, follows redirects,
 uses proxies, or connects outside `127.0.0.1:11434`. Tool calls can invoke only
 the two in-process fixed mocks (`get_ticket`, `add`); no shell, file, network,
 or MCP operation is exposed.
+
+## Decision Suite
+
+`benchmark-decision.json` is the registry and policy source. Both models are
+unapproved by default and have no pinned revision or SHA-256. The runner saves
+`BLOCKED / NOT_EVALUATED` results and does not start a runtime until an owner
+has pinned and approved the exact local files and configured an existing
+`llama-server` binary. It never uses `-hf`, downloads a model, or updates
+llama.cpp. Runtime access is restricted to direct HTTP on `127.0.0.1`; proxy
+variables are removed, redirects are rejected, and only the child process
+started by the runner is stopped.
+
+The registry targets LiquidAI d1-2B Q8_0 (llama.cpp b13377+) and Cloudflare
+Clef-2 Q4_K_M. Clef-2 requires its matching `mmproj-Clef-2-Q8_0.gguf`; upstream
+support landed in llama.cpp PR #34533. These are model-card facts, not approval
+of any local artifact. The local files' revision and SHA-256 must still be
+explicitly approved.
+
+One synthetic warmup is excluded from each phase. Smoke uses three requests
+and six decisions; Golden runs only when schema is valid, all six decisions
+are correct, and warm p50 is at most 3000 ms. Golden uses the fixed 50-case
+dataset and thresholds 0.50, 0.60, 0.70, 0.80, and 0.90. Its `PROMISING` label
+is a preliminary result only; it does not establish a 1% production risk bound
+or approve production adoption. Confidence is not treated as calibrated
+probability. Raw model responses are not persisted.
+
+Results still use `results/<run-id>/{summary.json,details.jsonl,report.md}`.
+Decision runs retain phase/request/decision counts and record unrun Golden
+cases when a smoke gate stops progression. `make report` and `make compare`
+operate only on those saved files; different suites are never compared as the
+same metric. The native decision endpoint does not receive a text-generation
+temperature or seed override; both are recorded as `NOT_APPLICABLE`.
 
 Check available disk and memory before a run. The runner blocks below 2 GiB
 free disk or 8 GiB `MemAvailable`. No model output is repaired or retried.

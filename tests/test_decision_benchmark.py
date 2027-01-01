@@ -1,0 +1,580 @@
+import hashlib
+import io
+import json
+import math
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ollama-systemone" / "src"))
+
+from decision_benchmark import (
+    _save_decision_run,
+    _usage_judgment,
+    _verify_model,
+    evaluate_answer,
+    load_decision_config,
+    request_json,
+    run_decision_suite,
+    smoke_gate,
+)
+from benchmark_tools import compare_runs, main as benchmark_main
+from systemone_bench.decision_metrics import (
+    answer_confidence,
+    answer_value,
+    correct,
+    parse_thresholds,
+    summarize_provider,
+    validate_confidence,
+)
+
+
+class SharedDecisionMetricsTests(unittest.TestCase):
+    def test_provider_scoring_functions_are_available_without_runtime_dependencies(self):
+        self.assertEqual(answer_value({"choice": "review"}, "choice"), "review")
+        self.assertTrue(correct("review", "review", "choice"))
+        self.assertEqual(answer_confidence({"confidence": 0.8}, "choice"), 0.8)
+        self.assertEqual(parse_thresholds("0.50,0.90"), [0.5, 0.9])
+
+    def test_provider_summary_counts_requests_not_decisions_for_latency(self):
+        rows = [
+            {
+                "model": "fixture",
+                "case_id": "multi",
+                "pass": 1,
+                "latency_ms": 80.0,
+                "expected": "review",
+                "prediction": "review",
+                "correct": True,
+                "confidence": 0.9,
+            },
+            {
+                "model": "fixture",
+                "case_id": "multi",
+                "pass": 1,
+                "latency_ms": 80.0,
+                "expected": "planning",
+                "prediction": "implementation",
+                "correct": False,
+                "confidence": 0.8,
+            },
+        ]
+        result = summarize_provider(rows, "fixture", [0.5, 0.9])
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(result["decisions"], 2)
+        self.assertEqual(result["thresholds"]["0.5"]["coverage"], 1.0)
+        self.assertEqual(result["thresholds"]["0.5"]["accepted_errors"], 1)
+        self.assertEqual(result["thresholds"]["0.9"]["coverage"], 0.5)
+
+
+class DecisionContractTests(unittest.TestCase):
+    def test_confidence_rejects_non_finite_and_out_of_range_values(self):
+        for confidence in (float("nan"), float("inf"), -0.01, 1.01, True):
+            with self.subTest(confidence=confidence), self.assertRaises(ValueError):
+                validate_confidence(confidence)
+
+    def test_answer_requires_expected_type_and_finite_confidence(self):
+        question = {"type": "choice", "criteria": {"review": "Review"}}
+        self.assertEqual(
+            evaluate_answer(question, {"choice": "review", "confidence": 0.9}, "review")[
+                "correct"
+            ],
+            True,
+        )
+        for answer in (
+            {"choice": "review", "confidence": float("nan")},
+            {"choice": "review", "confidence": 1.1},
+            {"choice": True, "confidence": 0.9},
+        ):
+            with self.subTest(answer=answer), self.assertRaises(ValueError):
+                evaluate_answer(question, answer, "review")
+
+    def test_smoke_gate_requires_all_six_correct_and_latency_at_most_three_seconds(self):
+        good = {
+            "requests": 3,
+            "decisions": 6,
+            "completed": 6,
+            "correct": 6,
+            "schema_failures": 0,
+            "warm_p50_ms": 3000,
+        }
+        self.assertTrue(smoke_gate(good)["passed"])
+        self.assertEqual(smoke_gate(good)["golden"], "RUN")
+
+        slow = dict(good, warm_p50_ms=3000.1)
+        self.assertFalse(smoke_gate(slow)["passed"])
+        self.assertEqual(smoke_gate(slow)["golden"], "NOT_RUN")
+        wrong = dict(good, correct=5)
+        self.assertFalse(smoke_gate(wrong)["passed"])
+
+    def test_registry_defaults_to_exact_two_unapproved_models(self):
+        config = load_decision_config(
+            Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        )
+        self.assertEqual(
+            {model["id"] for model in config["models"]},
+            {"liquidai-d1-2b", "cloudflare-clef-2"},
+        )
+        self.assertTrue(all(not model["approved"] for model in config["models"]))
+        self.assertTrue(all(model["sha256"] is None for model in config["models"]))
+
+    def _approved_fixture_config(self, temporary_directory):
+        config = load_decision_config(
+            Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        )
+        model = config["models"][0]
+        model_path = Path(temporary_directory) / model["model_file"]
+        model_path.write_bytes(b"fixture-model-identity")
+        model["model_path"] = str(model_path)
+        model["sha256"] = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        model["revision"] = "fixture-revision"
+        model["approved"] = True
+        binary = Path(temporary_directory) / "llama-server"
+        binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13377\\n'\n", encoding="utf-8")
+        binary.chmod(0o700)
+        config["runtime"]["server_binary"] = str(binary)
+        config["models"] = [model]
+        return config
+
+    @staticmethod
+    def _expected_response(config, payload):
+        questions = payload["questions"]
+        if "warmup" in questions:
+            return {"answers": {"warmup": {"choice": "warmup", "confidence": 0.9}}}
+        state_key = json.dumps(payload["state"], sort_keys=True)
+        for phase in ("smoke", "golden"):
+            path = Path(__file__).resolve().parents[1] / config["datasets"][phase]["path"]
+            for line in path.read_text(encoding="utf-8").splitlines():
+                row = json.loads(line)
+                if json.dumps(row["state"], sort_keys=True) == state_key:
+                    answers = {}
+                    for name, question in questions.items():
+                        value = row["expected"][name]
+                        answers[name] = {
+                            "choice" if question["type"] == "choice" else question["type"]: value,
+                            "confidence": 0.99,
+                        }
+                    return {"answers": answers}
+        raise AssertionError("fixture request not found in a fixed dataset")
+
+    def test_mock_smoke_gate_runs_golden_and_saves_deterministic_metrics(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            calls = 0
+
+            def transport(url, payload, **kwargs):
+                nonlocal calls
+                calls += 1
+                return self._expected_response(config, payload)
+
+            results = Path(temporary_directory) / "results"
+            code = run_decision_suite(config, results, transport=transport)
+            self.assertEqual(code, 0)
+            run_dir = next(results.iterdir())
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["execution_status"], "SUCCESS")
+            self.assertEqual(summary["evaluation_status"], "PASS")
+            self.assertEqual(summary["quality_judgment"], "PROMISING")
+            self.assertEqual(summary["phases"]["smoke"]["completed"], 6)
+            self.assertEqual(summary["phases"]["golden"]["completed"], 50)
+            self.assertEqual(summary["golden_thresholds"]["0.5"]["accepted_errors"], 0)
+            self.assertEqual(summary["golden_thresholds"]["0.5"]["coverage"], 1.0)
+            self.assertEqual(calls, 55)  # two excluded warmups plus 53 measured requests
+            comparable_fixture = dict(summary, working_tree_dirty=False)
+            self.assertEqual(
+                compare_runs(comparable_fixture, comparable_fixture)["status"],
+                "COMPARABLE",
+            )
+            self.assertTrue((run_dir / "report.md").is_file())
+            self.assertEqual(len((run_dir / "details.jsonl").read_text().splitlines()), 56)
+
+    def test_wrong_smoke_answer_is_saved_and_golden_is_not_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+
+            def transport(url, payload, **kwargs):
+                response = self._expected_response(config, payload)
+                if payload["state"].get("ticket", "").startswith("I was charged"):
+                    response["answers"]["team"]["choice"] = "technical"
+                return response
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=transport)
+            self.assertEqual(code, 0)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "SUCCESS")
+            self.assertEqual(summary["evaluation_status"], "FAIL")
+            self.assertEqual(summary["phases"]["smoke"]["correct"], 5)
+            self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
+            self.assertEqual(summary["counts"]["not_run"], 50)
+
+    def test_smoke_schema_failure_is_recorded_and_blocks_golden(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+
+            def transport(url, payload, **kwargs):
+                response = self._expected_response(config, payload)
+                if payload["state"].get("ticket", "").startswith("I was charged"):
+                    response["answers"].pop("refund")
+                return response
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=transport)
+            self.assertEqual(code, 0)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "SUCCESS")
+            self.assertEqual(summary["evaluation_status"], "FAIL")
+            self.assertEqual(summary["phases"]["smoke"]["schema_failures"], 1)
+            self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
+            self.assertTrue(
+                all(
+                    row["failure_code"] == "SMOKE_GATE_FAILED"
+                    for row in map(json.loads, (next(results.iterdir()) / "details.jsonl").read_text().splitlines())
+                    if row["phase"] == "golden"
+                )
+            )
+
+    def test_complete_but_wrong_golden_result_is_saved_as_model_failure(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+
+            def transport(url, payload, **kwargs):
+                response = self._expected_response(config, payload)
+                if payload["state"].get("task", "").startswith("Implement"):
+                    for answer in response["answers"].values():
+                        if "choice" in answer:
+                            answer["choice"] = "documentation"
+                return response
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=transport)
+            self.assertEqual(code, 0)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "SUCCESS")
+            self.assertEqual(summary["evaluation_status"], "FAIL")
+            self.assertEqual(summary["quality_judgment"], "NOT_PROMISING")
+            self.assertEqual(summary["phases"]["golden"]["completed"], 50)
+            self.assertTrue(
+                all(item["accepted_errors"] > 0 for item in summary["golden_thresholds"].values())
+            )
+
+    def test_slow_smoke_is_not_promising_synchronously_or_claimed_for_async_quality(self):
+        judgment = _usage_judgment({
+            "correct": 6,
+            "schema_failures": 0,
+            "timeouts": 0,
+            "warm_p50_ms": 3000.1,
+        })
+        self.assertEqual(judgment["synchronous"], "NOT_PROMISING")
+        self.assertEqual(judgment["asynchronous"], "INCONCLUSIVE")
+        self.assertEqual(judgment["production_adoption"], "NOT_DECIDED")
+
+    def test_late_mock_response_is_timeout_and_is_never_scored_or_retried(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            config["runtime"]["request_timeout_seconds"] = 0.01
+            calls = 0
+
+            def transport(url, payload, **kwargs):
+                nonlocal calls
+                calls += 1
+                if "warmup" not in payload["questions"] and calls == 2:
+                    time.sleep(0.02)
+                return self._expected_response(config, payload)
+
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=transport)
+            self.assertEqual(code, 2)
+            self.assertEqual(calls, 4)  # one warmup plus exactly three requests; no retry
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "PARTIAL")
+            self.assertEqual(summary["evaluation_status"], "INCONCLUSIVE")
+            self.assertEqual(summary["phases"]["smoke"]["timeouts"], 1)
+            self.assertEqual(summary["phases"]["smoke"]["completed"], 4)
+            self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
+
+    def test_one_blocked_model_does_not_prevent_other_model_evaluation(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            blocked = load_decision_config(
+                Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+            )["models"][1]
+            config["models"].append(blocked)
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(
+                    config,
+                    results,
+                    transport=lambda url, payload, **kwargs: self._expected_response(config, payload),
+                )
+            self.assertEqual(code, 2)
+            summaries = [
+                json.loads(path.joinpath("summary.json").read_text())
+                for path in results.iterdir()
+            ]
+            statuses = {item["execution_status"] for item in summaries}
+            self.assertEqual(statuses, {"SUCCESS", "BLOCKED"})
+
+    def test_decision_run_directory_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            summary = {
+                "run_id": "fixed-run",
+                "identity": {
+                    "model": {"model_id": "fixture"},
+                    "runtime": "fixture",
+                    "runtime_version": "fixture-v1",
+                    "backend": "CPU",
+                },
+                "execution_status": "BLOCKED",
+                "evaluation_status": "NOT_EVALUATED",
+                "quality_judgment": "INCONCLUSIVE",
+                "phases": {
+                    "smoke": {"status": "NOT_RUN", "requests": 3, "expected": 6, "correct": 0, "failed": 0, "not_run": 6, "warm_p50_ms": None},
+                    "golden": {"status": "NOT_RUN", "requests": 50, "expected": 50, "correct": 0, "failed": 0, "not_run": 50, "warm_p50_ms": None},
+                },
+            }
+            results = Path(temporary_directory)
+            _save_decision_run(results, summary, [])
+            with self.assertRaises(FileExistsError):
+                _save_decision_run(results, summary, [])
+
+    def test_unapproved_models_are_blocked_and_saved_without_inference(self):
+        config = load_decision_config(
+            Path(__file__).resolve().parents[1] / "benchmark-decision.json"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results = Path(temporary_directory) / "results"
+            def forbidden_transport(*args, **kwargs):
+                raise AssertionError("unapproved model must not infer")
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=forbidden_transport)
+            self.assertEqual(code, 2)
+            summaries = [
+                json.loads(path.joinpath("summary.json").read_text())
+                for path in results.iterdir()
+            ]
+            self.assertEqual(len(summaries), 2)
+            self.assertTrue(all(item["execution_status"] == "BLOCKED" for item in summaries))
+            self.assertTrue(all(item["evaluation_status"] == "NOT_EVALUATED" for item in summaries))
+
+    def test_runtime_identity_mismatch_is_rejected_before_version_probe(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            model = config["models"][0]
+            model["sha256"] = "0" * 64
+            with self.assertRaisesRegex(PermissionError, "SHA-256 mismatch"):
+                _verify_model(model, config["runtime"])
+
+    def test_unsupported_llama_build_is_recorded_without_starting_inference(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            binary = Path(config["runtime"]["server_binary"])
+            binary.write_text("#!/bin/sh\nprintf 'llama.cpp b13300\\n'\n", encoding="utf-8")
+            binary.chmod(0o700)
+            results = Path(temporary_directory) / "results"
+
+            def forbidden_transport(*args, **kwargs):
+                raise AssertionError("unsupported runtime must not infer")
+
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                code = run_decision_suite(config, results, transport=forbidden_transport)
+            self.assertEqual(code, 2)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "UNSUPPORTED")
+            self.assertEqual(summary["evaluation_status"], "NOT_EVALUATED")
+
+    def test_low_memory_preflight_blocks_before_warmup(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            results = Path(temporary_directory) / "results"
+            with (
+                patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}),
+                patch("decision_benchmark._resource_state", return_value={
+                    "mem_available_bytes": 7 * 1024**3,
+                    "swap_used_bytes": 0,
+                }),
+            ):
+                code = run_decision_suite(
+                    config,
+                    results,
+                    transport=lambda *args, **kwargs: self.fail("low memory must block"),
+                )
+            self.assertEqual(code, 2)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "BLOCKED")
+            self.assertIn("MemAvailable", summary["block_reason"])
+            self.assertEqual(summary["phases"]["smoke"]["not_run"], 6)
+
+    def test_continuous_swap_growth_stops_the_model_and_records_unrun_cases(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            results = Path(temporary_directory) / "results"
+            states = iter([
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 0},
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 0},
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 1},
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 2},
+                {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 2},
+            ])
+            with (
+                patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}),
+                patch("decision_benchmark._resource_state", side_effect=lambda: next(states)),
+            ):
+                code = run_decision_suite(
+                    config,
+                    results,
+                    transport=lambda url, payload, **kwargs: self._expected_response(config, payload),
+                )
+            self.assertEqual(code, 2)
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["execution_status"], "BLOCKED")
+            self.assertEqual(summary["phases"]["smoke"]["safety_stop_reason"], "swap use increased continuously")
+            self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
+
+    def _request(self, response_status=200, response_body=b'{"answers":{}}', delay=0):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(response_status)
+                self.send_header("Content-Length", str(len(response_body)))
+                if 300 <= response_status < 400:
+                    self.send_header("Location", "http://example.com/")
+                self.end_headers()
+                if delay:
+                    time.sleep(delay)
+                self.wfile.write(response_body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_port}/v1/systemone"
+
+    def test_request_refuses_redirect_and_oversized_body(self):
+        for status, body, limit, error in (
+            (302, b"redirect", 100, PermissionError),
+            (200, b"x" * 9, 8, ValueError),
+        ):
+            server, thread, url = self._request(status, body)
+            try:
+                with self.subTest(status=status), self.assertRaises(error):
+                    request_json(
+                        url,
+                        {},
+                        deadline=time.monotonic() + 1,
+                        timeout_seconds=1,
+                        max_response_bytes=limit,
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=1)
+
+    def test_request_uses_absolute_deadline_even_with_proxy_environment_set(self):
+        server, thread, url = self._request(delay=0.1)
+        try:
+            with patch.dict(os.environ, {"HTTP_PROXY": "http://192.0.2.1:3128"}):
+                with self.assertRaises(TimeoutError):
+                    request_json(
+                        url,
+                        {},
+                        deadline=time.monotonic() + 0.02,
+                        timeout_seconds=1,
+                        max_response_bytes=100,
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+
+    def test_request_rejects_non_loopback_before_connecting(self):
+        with self.assertRaises(PermissionError):
+            request_json(
+                "http://example.com:80/v1/systemone",
+                {},
+                deadline=time.monotonic() + 1,
+                timeout_seconds=1,
+                max_response_bytes=100,
+            )
+
+    def test_compare_never_treats_different_suites_as_same_metric(self):
+        latest = {
+            "run_id": "decision",
+            "suite_id": "systemone-decision-v1",
+            "evaluation_status": "PASS",
+            "metrics": {"p50_ms": 100},
+            "comparison_identity": {"suite_id": "systemone-decision-v1"},
+        }
+        baseline = {
+            "run_id": "tools",
+            "suite_id": "lfm3-structured-tools-v1",
+            "evaluation_status": "PASS",
+            "metrics": {"p50_ms": 1},
+            "comparison_identity": {"suite_id": "lfm3-structured-tools-v1"},
+        }
+        result = compare_runs(latest, baseline)
+        self.assertEqual(result["status"], "REFERENCE_ONLY")
+        self.assertFalse(result["performance_regression_judged"])
+        self.assertIn("suite_id", result["differences"])
+
+    def test_common_cli_registers_decision_suite_without_changing_tools_path(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results = Path(temporary_directory) / "results"
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = benchmark_main(
+                    ["benchmark-decision", "--results", str(results)]
+                )
+            self.assertEqual(code, 2)
+            summaries = [
+                json.loads(path.joinpath("summary.json").read_text())
+                for path in results.iterdir()
+            ]
+            self.assertEqual(len(summaries), 2)
+            self.assertTrue(all(item["suite_id"] == "systemone-decision-v1" for item in summaries))
+
+    def test_common_benchmark_continues_decision_after_tools_block(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with (
+                patch("benchmark_tools._run_suite", return_value=2) as tools_run,
+                patch("decision_benchmark.run_decision_suite", return_value=0) as decision_run,
+            ):
+                code = benchmark_main(["benchmark", "--results", temporary_directory])
+            self.assertEqual(code, 2)
+            tools_run.assert_called_once()
+            decision_run.assert_called_once()
+
+    def test_report_rebuilds_decision_report_from_saved_data(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            results = Path(temporary_directory) / "results"
+            with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
+                run_decision_suite(
+                    config,
+                    results,
+                    transport=lambda url, payload, **kwargs: self._expected_response(config, payload),
+                )
+            run_dir = next(results.iterdir())
+            (run_dir / "report.md").write_text("stale")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = benchmark_main(["report", "--results", str(results)])
+            self.assertEqual(code, 0)
+            self.assertIn("Decision benchmark report", (run_dir / "report.md").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
