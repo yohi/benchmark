@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from benchmark_tools import (
     _DeadlineHTTPConnection,
     OllamaClient,
     _ollama_case,
+    _preflight,
     _run_suite,
     compare_runs,
     evaluate_json_case,
@@ -165,16 +167,57 @@ class RunAndCompareTests(unittest.TestCase):
             with patch("benchmark_tools.MANIFEST", path), self.assertRaises(ValueError):
                 load_manifest()
 
-    def test_digest_mismatch_is_rejected_without_model_call(self):
+    def test_manifest_accepts_unprefixed_approved_digest(self):
+        manifest = json.loads(Path("benchmark-tools.json").read_text(encoding="utf-8"))
+        manifest["model"]["digest"] = "a" * 64
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with patch("benchmark_tools.MANIFEST", path):
+                self.assertEqual(load_manifest()["model"]["digest"], "a" * 64)
+
+    def test_preflight_checks_nearest_existing_ancestor_for_disk_space(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
+            output_root = Path(directory) / "not-created" / "results"
+            checked_paths = []
+
+            def disk_usage(path):
+                checked_paths.append(Path(path))
+                return SimpleNamespace(free=3 * 1024**3)
+
+            class FixtureClient:
+                def verify_identity(self, model, *, deadline=None):
+                    return "sha256:" + "a" * 64, {"version": "test"}
+
+            with (
+                patch("benchmark_tools._read_host", return_value={
+                    "mem_available_bytes": 8 * 1024**3,
+                    "swap_free_bytes": 1024**3,
+                }),
+                patch("benchmark_tools.shutil.disk_usage", side_effect=disk_usage),
+            ):
+                _preflight(load_manifest(), output_root, FixtureClient())
+
+            self.assertEqual(checked_paths, [Path(directory)])
+
+    def test_digest_mismatch_is_rejected_after_tags_without_version_call(self):
         client = OllamaClient("http://127.0.0.1:11434", 1)
-        client.request = lambda path, payload=None, timeout=None: (
-            {"models": [{"name": "lfm3:latest", "digest": "sha256:wrong"}]}
-            if path == "/api/tags" else {"version": "test"}
-        )
+        calls = []
+
+        def request(path, payload=None, *, timeout=None, deadline=None):
+            calls.append(path)
+            return (
+                {"models": [{"name": "lfm3:latest", "digest": "b" * 64}]}
+                if path == "/api/tags"
+                else {"version": "test"}
+            )
+
+        client.request = request
         with self.assertRaises(PermissionError):
             client.verify_identity(
-                {"tag": "lfm3", "digest": "sha256:approved"}
+                {"tag": "lfm3", "digest": "a" * 64}
             )
+        self.assertEqual(calls, ["/api/tags"])
 
     def test_digest_normalizes_official_tags_response_before_comparison(self):
         digest = "a" * 64
@@ -696,7 +739,11 @@ class RunAndCompareTests(unittest.TestCase):
             "backend": "CPU",
             "host": {"host": "host-a", "platform": "linux", "cpu": "cpu-a"},
             "conditions": {"threads": 16},
-            "model_identity": {"digest": "sha256:" + "a" * 64},
+            "model_identity": {
+                "id": "lfm3",
+                "tag": "lfm3",
+                "digest": "sha256:" + "a" * 64,
+            },
         }
 
         def run(run_id, *, backend="CPU", execution_status="SUCCESS"):
@@ -710,6 +757,7 @@ class RunAndCompareTests(unittest.TestCase):
                 "metrics": {"p50_ms": 10, "p95_ms": 20},
             }
 
+        self.assertEqual(compare_runs(run("same"), run("baseline"))["status"], "COMPARABLE")
         for latest in (run("unknown", backend="UNKNOWN"), run("partial", execution_status="PARTIAL")):
             with self.subTest(latest=latest["run_id"]):
                 result = compare_runs(
@@ -785,7 +833,15 @@ class RunAndCompareTests(unittest.TestCase):
 
         client = FixtureClient()
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
-            with patch("benchmark_tools._preflight", return_value={"host": {"ollama_version": "test"}}):
+            host = {
+                "ollama_version": "test",
+                "mem_available_bytes": 8 * 1024**3,
+                "swap_free_bytes": 1024**3,
+            }
+            with (
+                patch("benchmark_tools._preflight", return_value={"host": host}),
+                patch("benchmark_tools._read_host", return_value=host),
+            ):
                 code = _run_suite(manifest, client, Path(directory))
             run_dirs = list(Path(directory).iterdir())
             self.assertEqual(code, 0)
@@ -823,7 +879,15 @@ class RunAndCompareTests(unittest.TestCase):
 
         client = TimeoutClient()
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
-            with patch("benchmark_tools._preflight", return_value={"host": {"ollama_version": "test"}}):
+            host = {
+                "ollama_version": "test",
+                "mem_available_bytes": 8 * 1024**3,
+                "swap_free_bytes": 1024**3,
+            }
+            with (
+                patch("benchmark_tools._preflight", return_value={"host": host}),
+                patch("benchmark_tools._read_host", return_value=host),
+            ):
                 code = _run_suite(manifest, client, Path(directory))
             self.assertEqual(code, 2)
             self.assertEqual(client.calls, 7)  # warmup + one attempt per case

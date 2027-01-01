@@ -160,8 +160,11 @@ def load_manifest() -> dict[str, Any]:
     ):
         raise ValueError("runtime settings violate the approved execution contract")
     digest = manifest["model"]["digest"]
-    if digest is not None and (not isinstance(digest, str) or not digest.startswith("sha256:")):
-        raise ValueError("model digest must be null or an Ollama sha256 digest")
+    if digest is not None:
+        try:
+            _normalize_ollama_digest(digest)
+        except ValueError as exc:
+            raise ValueError("model digest must be null or an Ollama sha256 digest") from exc
     cases = manifest["cases"]
     if not isinstance(cases, list) or any(not isinstance(case, dict) for case in cases) or [case.get("id") for case in cases] != [
         "J01", "J02", "J03", "T01", "T02", "T03"
@@ -567,7 +570,10 @@ def _preflight(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     host = _read_host()
-    free_bytes = shutil.disk_usage(output_root if output_root.exists() else output_root.parent).free
+    disk_path = output_root
+    while not disk_path.exists():
+        disk_path = disk_path.parent
+    free_bytes = shutil.disk_usage(disk_path).free
     policy = manifest["policy"]
     if free_bytes < policy["minimum_free_disk_gib"] * 1024**3:
         raise PermissionError("BLOCKED: insufficient free disk space")
