@@ -344,8 +344,18 @@ def smoke_gate(summary: dict[str, Any]) -> dict[str, Any]:
             and summary["warm_p50_ms"] <= 3000
         ),
     }
+    observed = {
+        "request_count": summary.get("requests"),
+        "decision_count": summary.get("decisions"),
+        "schema": summary.get("schema_failures"),
+        "all_correct": {
+            "completed": summary.get("completed"),
+            "correct": summary.get("correct"),
+        },
+        "warm_latency": summary.get("warm_p50_ms"),
+    }
     reasons = [
-        f"{name} failed (observed {summary.get(name, summary.get('warm_p50_ms'))})"
+        f"{name} failed (observed {observed[name]})"
         for name, passed in checks.items()
         if not passed
     ]
@@ -859,6 +869,7 @@ def _phase_rows(
             for name, question in questions.items():
                 details.append(_not_run_detail(model_id, phase, case, name, question, expected, "SAFETY_STOP"))
             for remaining_case in dataset[case_index + 1:]:
+                expected_count += len(remaining_case["questions"])
                 for name, question in remaining_case["questions"].items():
                     details.append(
                         _not_run_detail(
@@ -941,7 +952,7 @@ def _phase_rows(
                     "failure_code": "SCHEMA_FAILURE",
                     "error": str(exc),
                 })
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, RuntimeError) as exc:
             timeout_count += 1
             for name, question in questions.items():
                 details.append({

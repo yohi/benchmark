@@ -416,6 +416,20 @@ class DecisionContractTests(unittest.TestCase):
         wrong = dict(good, correct=5)
         self.assertFalse(smoke_gate(wrong)["passed"])
 
+    def test_smoke_gate_reasons_report_the_failed_check_value(self):
+        summary = {
+            "requests": 2,
+            "decisions": 6,
+            "completed": 6,
+            "correct": 6,
+            "schema_failures": 0,
+            "warm_p50_ms": 123,
+        }
+
+        result = smoke_gate(summary)
+
+        self.assertIn("request_count failed (observed 2)", result["reasons"])
+
     def test_registry_defaults_to_exact_two_unapproved_models(self):
         config = load_decision_config(
             Path(__file__).resolve().parents[1] / "benchmark-decision.json"
@@ -1019,6 +1033,81 @@ class DecisionContractTests(unittest.TestCase):
                 timeout_seconds=1,
                 max_response_bytes=100,
             )
+
+    def test_phase_rows_counts_all_decisions_after_safety_stop(self):
+        question = {"type": "choice", "criteria": {"review": "Review"}}
+        dataset = [
+            {
+                "id": f"case-{index}",
+                "state": {},
+                "questions": {"first": question, "second": question},
+                "expected": {"first": "review", "second": "review"},
+            }
+            for index in range(2)
+        ]
+        runtime = {
+            "minimum_mem_available_bytes": 8 * 1024**3,
+            "request_timeout_seconds": 1,
+            "max_response_bytes": 1024,
+        }
+
+        with patch.object(
+            decision_benchmark,
+            "_resource_state",
+            return_value={"mem_available_bytes": 1, "swap_used_bytes": 0},
+        ):
+            details, metrics = decision_benchmark._phase_rows(
+                "fixture",
+                "smoke",
+                dataset,
+                "http://127.0.0.1:11434/v1/systemone",
+                runtime,
+                time.monotonic() + 10,
+                transport=None,
+            )
+
+        self.assertEqual(metrics["expected"], 4)
+        self.assertEqual(metrics["not_run"], 4)
+        self.assertEqual(len(details), 4)
+        self.assertEqual(metrics["safety_stop_reason"], "MemAvailable is unknown or below 8 GiB")
+
+    def test_phase_rows_records_wrapped_request_errors(self):
+        question = {"type": "choice", "criteria": {"review": "Review"}}
+        dataset = [
+            {
+                "id": "case-1",
+                "state": {},
+                "questions": {"first": question},
+                "expected": {"first": "review"},
+            }
+        ]
+        runtime = {
+            "minimum_mem_available_bytes": 8 * 1024**3,
+            "request_timeout_seconds": 1,
+            "max_response_bytes": 1024,
+        }
+        healthy_resources = {"mem_available_bytes": 32 * 1024**3, "swap_used_bytes": 0}
+
+        with (
+            patch.object(decision_benchmark, "_resource_state", return_value=healthy_resources),
+            patch.object(
+                decision_benchmark,
+                "request_json",
+                side_effect=RuntimeError("local runtime request failed: OSError"),
+            ),
+        ):
+            details, metrics = decision_benchmark._phase_rows(
+                "fixture",
+                "smoke",
+                dataset,
+                "http://127.0.0.1:11434/v1/systemone",
+                runtime,
+                time.monotonic() + 10,
+                transport=None,
+            )
+
+        self.assertEqual(details[0]["failure_code"], "REQUEST_ERROR")
+        self.assertEqual(metrics["timeouts"], 1)
 
     def test_compare_never_treats_different_suites_as_same_metric(self):
         latest = {

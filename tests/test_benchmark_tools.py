@@ -95,6 +95,19 @@ class ToolEvaluationTests(unittest.TestCase):
 
 
 class RunAndCompareTests(unittest.TestCase):
+    def test_non_regular_run_artifact_preserves_validation_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            run_dir = root / "run-1"
+            run_dir.mkdir(parents=True)
+            (run_dir / "summary.json").mkdir()
+
+            with (
+                patch.object(benchmark_tools, "RESULTS_ROOT", root),
+                self.assertRaisesRegex(ValueError, "run artifact is not a regular file"),
+            ):
+                benchmark_tools._validated_run_artifact(run_dir, "summary.json")
+
     def test_latest_run_symlink_is_rejected_before_loading_external_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "results"

@@ -143,15 +143,16 @@ def _validated_run_artifact(
         raise ValueError("run artifact must not be a symlink")
     try:
         resolved = candidate.resolve(strict=must_exist)
-        resolved.relative_to(run)
-        if must_exist and not resolved.is_file():
-            raise ValueError("run artifact is not a regular file")
-        if not must_exist and resolved.exists() and not resolved.is_file():
-            raise ValueError("run artifact is not a regular file")
     except OSError as exc:
         raise ValueError("run artifact could not be validated") from exc
+    try:
+        resolved.relative_to(run)
     except ValueError as exc:
         raise ValueError("run artifact must remain inside its run directory") from exc
+    if must_exist and not resolved.is_file():
+        raise ValueError("run artifact is not a regular file")
+    if not must_exist and resolved.exists() and not resolved.is_file():
+        raise ValueError("run artifact is not a regular file")
     return resolved
 
 
