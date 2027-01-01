@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import math
 import statistics
+from decimal import Decimal
 from typing import Any
+
+
+_NUMERIC_TYPES = (int, float, Decimal)
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -23,7 +27,7 @@ def answer_value(answer: dict[str, Any], qtype: str) -> Any:
         value = answer.get("noul")
         if isinstance(value, bool):
             return value
-        if isinstance(value, (int, float)):
+        if isinstance(value, _NUMERIC_TYPES) and not isinstance(value, bool):
             return value >= 0.5
         return value
     if qtype == "score":
@@ -33,9 +37,13 @@ def answer_value(answer: dict[str, Any], qtype: str) -> Any:
 
 def answer_confidence(answer: dict[str, Any], qtype: str) -> float | None:
     confidence = answer.get("confidence")
-    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+    if isinstance(confidence, _NUMERIC_TYPES) and not isinstance(confidence, bool):
         return float(confidence)
-    if qtype == "noul" and isinstance(answer.get("noul"), (int, float)):
+    if (
+        qtype == "noul"
+        and isinstance(answer.get("noul"), _NUMERIC_TYPES)
+        and not isinstance(answer.get("noul"), bool)
+    ):
         probability = float(answer["noul"])
         return max(probability, 1.0 - probability)
     return None
@@ -46,9 +54,9 @@ def correct(prediction: Any, expected: Any, qtype: str) -> bool | None:
         return None
     if (
         qtype == "score"
-        and isinstance(expected, (int, float))
+        and isinstance(expected, _NUMERIC_TYPES)
         and not isinstance(expected, bool)
-        and isinstance(prediction, (int, float))
+        and isinstance(prediction, _NUMERIC_TYPES)
         and not isinstance(prediction, bool)
     ):
         return round(float(prediction)) == round(float(expected))
@@ -75,7 +83,7 @@ def parse_thresholds(spec: str) -> list[float]:
 def validate_confidence(value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, _NUMERIC_TYPES):
         raise ValueError("confidence must be a finite number between 0 and 1")
     confidence = float(value)
     if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:

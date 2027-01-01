@@ -106,6 +106,55 @@ def _validated_results_path(path: Path) -> Path:
     return resolved_path
 
 
+def _validated_run_directory(
+    results: Path,
+    run_dir: Path,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    root = _validated_results_path(results)
+    candidate = Path(run_dir)
+    if candidate.is_symlink():
+        raise ValueError("run directory must not be a symlink")
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+        if resolved.parent != root:
+            raise ValueError("run directory must be a direct child of results")
+        if must_exist and not resolved.is_dir():
+            raise ValueError("run directory is not a directory")
+        if not must_exist and resolved.exists() and not resolved.is_dir():
+            raise ValueError("run path is not a directory")
+    except OSError as exc:
+        raise ValueError("run directory could not be validated") from exc
+    return resolved
+
+
+def _validated_run_artifact(
+    run_dir: Path,
+    name: str,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    if name not in {"summary.json", "details.jsonl", "report.md"}:
+        raise ValueError("unknown run artifact")
+    run = _validated_run_directory(Path(run_dir).parent, run_dir)
+    candidate = run / name
+    if candidate.is_symlink():
+        raise ValueError("run artifact must not be a symlink")
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+        resolved.relative_to(run)
+        if must_exist and not resolved.is_file():
+            raise ValueError("run artifact is not a regular file")
+        if not must_exist and resolved.exists() and not resolved.is_file():
+            raise ValueError("run artifact is not a regular file")
+    except OSError as exc:
+        raise ValueError("run artifact could not be validated") from exc
+    except ValueError as exc:
+        raise ValueError("run artifact must remain inside its run directory") from exc
+    return resolved
+
+
 def _canonical_hash(value: Any) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
@@ -651,6 +700,7 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
             or not_run != 0
             or run.get("evaluation_status") not in {"PASS", "FAIL"}
             or run.get("working_tree_dirty") is not False
+            or run.get("measurement_source") != "runtime"
         ):
             return False
         phases = run.get("phases", {})
@@ -665,6 +715,8 @@ def _run_is_comparable(run: dict[str, Any]) -> bool:
         return False
     identity = run.get("comparison_identity")
     if not isinstance(identity, dict):
+        return False
+    if decision_suite and identity.get("measurement_source") != "runtime":
         return False
     required = ("dataset_hash", "policy_hash", "runtime", "backend", "host", "conditions")
     if any(key not in identity or _identity_has_unknown(identity[key]) for key in required):
@@ -945,7 +997,7 @@ def compare_runs(latest: dict[str, Any], baseline: dict[str, Any] | None) -> dic
     if right.get("runtime_version") is None:
         right["runtime_version"] = baseline.get("identity", {}).get("ollama_version")
     keys = (
-        "suite_id", "dataset_hash", "policy_hash", "runtime", "runtime_version",
+        "suite_id", "measurement_source", "dataset_hash", "policy_hash", "runtime", "runtime_version",
         "backend", "host", "conditions", "model_identity"
     )
     differences = {key: {"latest": left.get(key), "baseline": right.get(key)} for key in keys if left.get(key) != right.get(key)}
@@ -994,22 +1046,35 @@ def compare_runs(latest: dict[str, Any], baseline: dict[str, Any] | None) -> dic
 
 
 def _load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    summary = parse_strict_json((run_dir / "summary.json").read_text(encoding="utf-8"))
+    run_dir = _validated_run_directory(Path(run_dir).parent, run_dir)
+    summary_path = _validated_run_artifact(run_dir, "summary.json")
+    details_path = _validated_run_artifact(run_dir, "details.jsonl")
+    summary = parse_strict_json(summary_path.read_text(encoding="utf-8"))
     details = [
         parse_strict_json(line)
-        for line in (run_dir / "details.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in details_path.read_text(encoding="utf-8").splitlines()
         if line
     ]
     return summary, details
 
 
 def _latest_run(results: Path) -> Path | None:
+    results = _validated_results_path(results)
     candidates = []
     if not results.is_dir():
         return None
     for path in results.iterdir():
-        if path.is_dir() and (path / "summary.json").is_file():
-            candidates.append(path)
+        if path.is_symlink():
+            raise ValueError("results entries must not be symlinks")
+        if path.is_dir():
+            run_dir = _validated_run_directory(results, path)
+            summary_path = _validated_run_artifact(
+                run_dir,
+                "summary.json",
+                must_exist=False,
+            )
+            if summary_path.is_file():
+                candidates.append(run_dir)
     return max(candidates, key=lambda path: (path / "summary.json").stat().st_mtime_ns) if candidates else None
 
 
@@ -1264,11 +1329,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"decision suite failed to start: {exc}", file=sys.stderr)
             decision_status = 2
         return max(status, decision_status)
-    latest_dir = _latest_run(args.results)
-    if latest_dir is None:
-        print("NO_RESULTS")
+    try:
+        latest_dir = _latest_run(args.results)
+        if latest_dir is None:
+            print("NO_RESULTS")
+            return 2
+        latest, details = _load_run(latest_dir)
+    except (OSError, ValueError) as exc:
+        print(f"saved results path rejected: {exc}", file=sys.stderr)
         return 2
-    latest, details = _load_run(latest_dir)
     if args.command == "report":
         if latest.get("suite_id") == "systemone-decision-v1":
             from decision_benchmark import _render_decision_report
@@ -1276,7 +1345,16 @@ def main(argv: list[str] | None = None) -> int:
             report = _render_decision_report(latest, details)
         else:
             report = render_report(latest, details)
-        (latest_dir / "report.md").write_text(report, encoding="utf-8")
+        try:
+            report_path = _validated_run_artifact(
+                latest_dir,
+                "report.md",
+                must_exist=False,
+            )
+            report_path.write_text(report, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"report path rejected: {exc}", file=sys.stderr)
+            return 2
         print(report, end="")
         return 0
     baseline = None
@@ -1284,9 +1362,22 @@ def main(argv: list[str] | None = None) -> int:
         if not args.baseline or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_T" for char in args.baseline):
             print("baseline run ID is invalid", file=sys.stderr)
             return 2
-        path = args.results / args.baseline
-        if (path / "summary.json").is_file():
-            baseline, _ = _load_run(path)
+        try:
+            path = _validated_run_directory(
+                args.results,
+                args.results / args.baseline,
+                must_exist=False,
+            )
+            summary_path = _validated_run_artifact(
+                path,
+                "summary.json",
+                must_exist=False,
+            )
+            if summary_path.is_file():
+                baseline, _ = _load_run(path)
+        except (OSError, ValueError) as exc:
+            print(f"baseline path rejected: {exc}", file=sys.stderr)
+            return 2
     comparison = compare_runs(latest, baseline)
     if args.baseline and baseline is None:
         comparison = {"status": "NO_BASELINE", "performance_regression_judged": False}

@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -311,10 +312,11 @@ def evaluate_answer(
     elif qtype == "score":
         if (
             isinstance(prediction, bool)
-            or not isinstance(prediction, (int, float))
+            or not isinstance(prediction, (int, float, Decimal))
             or not math.isfinite(float(prediction))
             or isinstance(expected, bool)
-            or not isinstance(expected, (int, float))
+            or not isinstance(expected, (int, float, Decimal))
+            or not math.isfinite(float(expected))
         ):
             raise ValueError("score answer and expectation must be finite numbers")
     else:
@@ -351,18 +353,36 @@ def smoke_gate(summary: dict[str, Any]) -> dict[str, Any]:
             "golden": "RUN" if all(checks.values()) else "NOT_RUN"}
 
 
-def _usage_judgment(smoke: dict[str, Any], golden: dict[str, Any] | None = None) -> dict[str, str]:
-    if smoke.get("safety_stop_reason") or smoke.get("timeouts"):
+def _usage_judgment(
+    smoke: dict[str, Any],
+    golden: dict[str, Any] | None = None,
+    *,
+    max_warm_p50_ms: float = 3000,
+) -> dict[str, str]:
+    if (
+        smoke.get("safety_stop_reason")
+        or smoke.get("timeouts")
+        or smoke.get("schema_failures")
+        or smoke.get("completed", 6) != 6
+    ):
         sync = asynchronous = "INCONCLUSIVE"
-    elif smoke.get("schema_failures") or smoke.get("correct") != 6:
+    elif smoke.get("correct") != 6:
         sync = asynchronous = "NOT_PROMISING"
     elif isinstance(smoke.get("warm_p50_ms"), (int, float)) and smoke["warm_p50_ms"] > 3000:
         sync, asynchronous = "NOT_PROMISING", "INCONCLUSIVE"
     elif golden is not None and golden.get("safety_stop_reason"):
         sync = asynchronous = "INCONCLUSIVE"
+    elif golden is not None and (
+        golden.get("timeouts")
+        or golden.get("schema_failures")
+        or golden.get("completed") != 50
+    ):
+        sync = asynchronous = "INCONCLUSIVE"
     elif golden is not None:
         promising = (
             golden.get("completed") == 50
+            and isinstance(golden.get("warm_p50_ms"), (int, float))
+            and golden["warm_p50_ms"] <= max_warm_p50_ms
             and any(
                 item.get("accepted_errors") == 0
                 and item.get("coverage") is not None
@@ -553,6 +573,45 @@ def _loopback_url(url: str) -> tuple[str, int, str]:
     return parsed.hostname, parsed.port, parsed.path
 
 
+def _read_deadline_body(
+    response: http.client.HTTPResponse,
+    connection: benchmark_tools._DeadlineHTTPConnection,
+    deadline: float,
+    max_response_bytes: int,
+) -> bytes:
+    content_length = response.getheader("Content-Length")
+    expected_size = None
+    if content_length is not None:
+        try:
+            expected_size = int(content_length)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("response Content-Length is invalid") from exc
+        if expected_size < 0:
+            raise ValueError("response Content-Length is invalid")
+        if expected_size > max_response_bytes:
+            raise ValueError("response body exceeds configured size limit")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("response body exceeded absolute deadline")
+        if connection.sock is not None:
+            connection.sock.settimeout(remaining)
+        chunk = response.read1(min(65536, max_response_bytes + 1 - total))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("response body arrived after deadline")
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_response_bytes:
+            raise ValueError("response body exceeds configured size limit")
+    if expected_size is not None and total != expected_size:
+        raise ValueError("response body is incomplete")
+    return b"".join(chunks)
+
+
 def request_json(
     url: str,
     payload: dict[str, Any],
@@ -562,10 +621,21 @@ def request_json(
     max_response_bytes: int,
 ) -> dict[str, Any]:
     host, port, path = _loopback_url(url)
-    remaining = min(timeout_seconds, deadline - time.monotonic())
-    if remaining <= 0:
+    request_deadline = min(deadline, time.monotonic() + timeout_seconds)
+    if request_deadline <= time.monotonic():
         raise TimeoutError("request deadline expired")
-    connection = http.client.HTTPConnection(host, port, timeout=remaining)
+    connection = benchmark_tools._DeadlineHTTPConnection(
+        host,
+        port,
+        deadline=request_deadline,
+    )
+    deadline_timer = threading.Timer(
+        max(0.0, request_deadline - time.monotonic()),
+        connection.abort,
+    )
+    deadline_timer.daemon = True
+    deadline_timer.start()
+    response = None
     try:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         connection.request(
@@ -574,38 +644,43 @@ def request_json(
             body=body,
             headers={"Content-Type": "application/json", "Connection": "close"},
         )
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= request_deadline:
             raise TimeoutError("request deadline expired before response")
         response = connection.getresponse()
+        if time.monotonic() >= request_deadline:
+            raise TimeoutError("response headers arrived after deadline")
         if 300 <= response.status < 400:
             raise PermissionError("redirect responses are forbidden")
         if response.status != 200:
             raise OSError(f"local runtime returned HTTP {response.status}")
-        if response.length is not None and response.length > max_response_bytes:
-            raise ValueError("response body exceeds configured size limit")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            remaining = min(timeout_seconds, deadline - time.monotonic())
-            if remaining <= 0:
-                raise TimeoutError("response body exceeded absolute deadline")
-            if connection.sock is not None:
-                connection.sock.settimeout(remaining)
-            chunk = response.read(min(65536, max_response_bytes + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > max_response_bytes:
-                raise ValueError("response body exceeds configured size limit")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("response body exceeded absolute deadline")
-        value = _strict_json(b"".join(chunks).decode("utf-8"))
+        response_body = _read_deadline_body(
+            response,
+            connection,
+            request_deadline,
+            max_response_bytes,
+        )
+        value = _strict_json(response_body.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError("runtime response must be a JSON object")
         return value
+    except (TimeoutError, socket.timeout) as exc:
+        raise TimeoutError("request deadline exceeded") from exc
+    except PermissionError:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        if time.monotonic() >= request_deadline:
+            raise TimeoutError("request deadline exceeded") from exc
+        raise RuntimeError(f"local runtime request failed: {type(exc).__name__}") from exc
     finally:
-        connection.close()
+        deadline_timer.cancel()
+        try:
+            if response is not None:
+                response.close()
+        finally:
+            try:
+                connection.close()
+            finally:
+                connection.close_deadline_socket()
 
 
 def _reserve_port() -> int:
@@ -676,23 +751,48 @@ def _wait_health(url: str, process: subprocess.Popen[bytes], deadline: float) ->
         else:
             swap_growth_streak = 0
         previous_swap = current_swap
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(0.1, remaining))
+        request_deadline = min(deadline, time.monotonic() + 0.1)
+        connection = benchmark_tools._DeadlineHTTPConnection(
+            "127.0.0.1",
+            port,
+            deadline=request_deadline,
+        )
+        deadline_timer = threading.Timer(
+            max(0.0, request_deadline - time.monotonic()),
+            connection.abort,
+        )
+        deadline_timer.daemon = True
+        deadline_timer.start()
+        response = None
         try:
             connection.request("GET", path.replace("/v1/systemone", "/health"))
+            if time.monotonic() >= request_deadline:
+                raise TimeoutError("health response exceeded load deadline")
             response = connection.getresponse()
+            if time.monotonic() >= request_deadline:
+                raise TimeoutError("health response headers arrived after load deadline")
             if response.status == 200:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("health response arrived after load deadline")
-                response.read(4096)
+                _read_deadline_body(response, connection, request_deadline, 4096)
                 return
             if 300 <= response.status < 400:
                 raise PermissionError("health endpoint redirected")
+        except (TimeoutError, socket.timeout) as exc:
+            raise TimeoutError("health check timed out") from exc
         except PermissionError:
             raise
         except (OSError, http.client.HTTPException):
-            pass
+            if time.monotonic() >= request_deadline:
+                raise TimeoutError("health check timed out")
         finally:
-            connection.close()
+            deadline_timer.cancel()
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                try:
+                    connection.close()
+                finally:
+                    connection.close_deadline_socket()
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     raise TimeoutError("llama-server health check timed out")
 
@@ -966,6 +1066,7 @@ def _render_decision_report(summary: dict[str, Any], details: list[dict[str, Any
         f"- Synchronous / asynchronous: **{summary.get('usage_judgment', {}).get('synchronous', 'INCONCLUSIVE')} / {summary.get('usage_judgment', {}).get('asynchronous', 'INCONCLUSIVE')}**",
         f"- Runtime / version / backend: {summary['identity']['runtime']} / {summary['identity']['runtime_version']} / {summary['identity']['backend']}",
         f"- Dataset / policy hash: `{summary.get('dataset_hash', 'UNKNOWN')}` / `{summary.get('policy_hash', 'UNKNOWN')}`",
+        f"- Measurement source: `{summary.get('measurement_source', 'UNKNOWN')}`",
         f"- Model load ms / peak RAM bytes: {show(metrics.get('model_load_ms'))} / {show(metrics.get('peak_ram_bytes'))}",
         *([f"- Block reason: {summary['block_reason']}"] if summary.get("block_reason") else []),
         "",
@@ -1081,6 +1182,7 @@ def _run_model(
         "schema_version": 1,
         "run_id": run_id,
         "suite_id": config["suite_id"],
+        "measurement_source": "fixture" if transport is not None else "runtime",
         "execution_status": "BLOCKED",
         "evaluation_status": "NOT_EVALUATED",
         "dataset_hash": hashlib.sha256(
@@ -1099,6 +1201,7 @@ def _run_model(
         "identity": identity,
         "comparison_identity": {
             "suite_id": config["suite_id"],
+            "measurement_source": "fixture" if transport is not None else "runtime",
             "dataset_hash": hashlib.sha256(
                 json.dumps(identity["dataset_hashes"], sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
@@ -1186,7 +1289,7 @@ def _run_model(
         phases["smoke"].update(smoke)
         phases["smoke"]["status"] = (
             "BLOCKED" if smoke["safety_stop_reason"]
-            else "SUCCESS" if smoke["timeouts"] == 0
+            else "SUCCESS" if smoke["timeouts"] == 0 and smoke["schema_failures"] == 0
             else "PARTIAL"
         )
         phases["smoke"]["reason"] = "; ".join(gate["reasons"]) if gate["reasons"] else "all smoke gates passed"
@@ -1227,7 +1330,7 @@ def _run_model(
             phases["golden"]["warmup_ms"] = golden_warmup_ms
             phases["golden"]["status"] = (
                 "BLOCKED" if golden["safety_stop_reason"]
-                else "SUCCESS" if golden["timeouts"] == 0
+                else "SUCCESS" if golden["timeouts"] == 0 and golden["schema_failures"] == 0
                 else "PARTIAL"
             )
             thresholds = golden["thresholds"]
@@ -1251,7 +1354,11 @@ def _run_model(
             )
             if golden["safety_stop_reason"]:
                 summary["quality_judgment"] = "INCONCLUSIVE"
-                summary["usage_judgment"] = _usage_judgment(smoke, golden)
+                summary["usage_judgment"] = _usage_judgment(
+                    smoke,
+                    golden,
+                    max_warm_p50_ms=config["policy"]["smoke_warm_p50_max_ms"],
+                )
                 summary["evaluation_status"] = "NOT_EVALUATED"
                 summary["execution_status"] = "BLOCKED"
             elif golden["timeouts"] or golden["schema_failures"] or golden["completed"] != 50:
@@ -1261,7 +1368,11 @@ def _run_model(
                 summary["execution_status"] = "PARTIAL"
             else:
                 summary["quality_judgment"] = "PROMISING" if golden_promising else "NOT_PROMISING"
-                summary["usage_judgment"] = _usage_judgment(smoke, golden)
+                summary["usage_judgment"] = _usage_judgment(
+                    smoke,
+                    golden,
+                    max_warm_p50_ms=config["policy"]["smoke_warm_p50_max_ms"],
+                )
                 summary["evaluation_status"] = "PASS" if golden_promising else "FAIL"
                 summary["execution_status"] = (
                     "SUCCESS" if golden["timeouts"] == 0 and golden["completed"] == 50 else "PARTIAL"
@@ -1287,10 +1398,13 @@ def _run_model(
                 summary["evaluation_status"] = "NOT_EVALUATED"
                 summary["execution_status"] = "BLOCKED"
             else:
-                summary["quality_judgment"] = "NOT_PROMISING"
+                smoke_scored = smoke["timeouts"] == 0 and smoke["schema_failures"] == 0
+                summary["quality_judgment"] = (
+                    "NOT_PROMISING" if smoke_scored else "INCONCLUSIVE"
+                )
                 summary["usage_judgment"] = _usage_judgment(smoke)
-                summary["evaluation_status"] = "FAIL" if smoke["timeouts"] == 0 else "INCONCLUSIVE"
-                summary["execution_status"] = "SUCCESS" if smoke["timeouts"] == 0 else "PARTIAL"
+                summary["evaluation_status"] = "FAIL" if smoke_scored else "INCONCLUSIVE"
+                summary["execution_status"] = "SUCCESS" if smoke_scored else "PARTIAL"
         summary["counts"] = {
             "passed": sum(row.get("correct") is True for row in details),
             "failed": sum(row.get("correct") is False for row in details),

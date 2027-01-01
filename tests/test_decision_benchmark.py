@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -170,7 +171,13 @@ class DecisionContractTests(unittest.TestCase):
             def request(self, method, path):
                 raise OSError("fixture endpoint is not ready")
 
+            def abort(self):
+                pass
+
             def close(self):
+                pass
+
+            def close_deadline_socket(self):
                 pass
 
         def new_connection(*args, **kwargs):
@@ -183,7 +190,11 @@ class DecisionContractTests(unittest.TestCase):
 
         process = type("RunningProcess", (), {"poll": lambda self: None})()
         with (
-            patch.object(decision_benchmark.http.client, "HTTPConnection", side_effect=new_connection),
+            patch.object(
+                benchmark_tools,
+                "_DeadlineHTTPConnection",
+                side_effect=new_connection,
+            ),
             patch.object(decision_benchmark, "_resource_state", return_value={
                 "mem_available_bytes": 32 * 1024**3,
                 "swap_used_bytes": 0,
@@ -199,6 +210,50 @@ class DecisionContractTests(unittest.TestCase):
                     deadline=10000,
                 )
         self.assertEqual(attempts, 3)
+
+    def test_health_response_deadline_and_body_completion(self):
+        class RunningProcess:
+            def poll(self):
+                return None
+
+        cases = (
+            ("complete", 0, 0, None, None),
+            ("slow_headers", 0.05, 0, None, TimeoutError),
+            ("slow_body", 0, 0.05, None, TimeoutError),
+            ("incomplete_body", 0, 0, 20, ValueError),
+        )
+        for name, header_delay, body_delay, content_length, expected_error in cases:
+            with self.subTest(name=name):
+                server, thread, url = self._health_request(
+                    header_delay=header_delay,
+                    body_delay=body_delay,
+                    content_length=content_length,
+                )
+                try:
+                    with patch(
+                        "decision_benchmark._resource_state",
+                        return_value={
+                            "mem_available_bytes": 32 * 1024**3,
+                            "swap_used_bytes": 0,
+                        },
+                    ):
+                        if expected_error is None:
+                            decision_benchmark._wait_health(
+                                url,
+                                RunningProcess(),
+                                deadline=time.monotonic() + 1,
+                            )
+                        else:
+                            with self.assertRaises(expected_error):
+                                decision_benchmark._wait_health(
+                                    url,
+                                    RunningProcess(),
+                                    deadline=time.monotonic() + 0.02,
+                                )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=1)
 
     def test_cli_rejects_results_paths_outside_root_and_symlink_escapes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -265,6 +320,39 @@ class DecisionContractTests(unittest.TestCase):
         ):
             with self.subTest(answer=answer), self.assertRaises(ValueError):
                 evaluate_answer(question, answer, "review")
+
+    def test_decimal_confidence_from_http_json_is_graded(self):
+        body = b'{"answers":{"team":{"choice":"review","confidence":0.875}}}'
+        server, thread, url = self._request(response_body=body)
+        try:
+            response = request_json(
+                url,
+                {},
+                deadline=time.monotonic() + 1,
+                timeout_seconds=1,
+                max_response_bytes=1024,
+            )
+            answer = response["answers"]["team"]
+            self.assertIs(type(answer["confidence"]), Decimal)
+            self.assertEqual(
+                evaluate_answer(
+                    {"type": "choice", "criteria": {"review": "Review"}},
+                    answer,
+                    "review",
+                )["confidence"],
+                0.875,
+            )
+            score = evaluate_answer(
+                {"type": "score"},
+                {"score": Decimal("3.25"), "confidence": Decimal("0.875")},
+                Decimal("3.25"),
+            )
+            self.assertTrue(score["correct"])
+            self.assertEqual(score["confidence"], 0.875)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
 
     def test_smoke_gate_requires_all_six_correct_and_latency_at_most_three_seconds(self):
         good = {
@@ -374,11 +462,11 @@ class DecisionContractTests(unittest.TestCase):
             self.assertEqual(summary["golden_thresholds"]["0.5"]["accepted_errors"], 0)
             self.assertEqual(summary["golden_thresholds"]["0.5"]["coverage"], 1.0)
             self.assertEqual(calls, 55)  # two excluded warmups plus 53 measured requests
-            comparable_fixture = dict(summary, working_tree_dirty=False)
-            self.assertEqual(
-                compare_runs(comparable_fixture, comparable_fixture)["status"],
-                "COMPARABLE",
-            )
+            self.assertEqual(summary.get("measurement_source"), "fixture")
+            self.assertEqual(compare_runs(summary, summary)["status"], "REFERENCE_ONLY")
+            legacy = dict(summary)
+            legacy.pop("measurement_source")
+            self.assertEqual(compare_runs(legacy, legacy)["status"], "REFERENCE_ONLY")
             self.assertTrue((run_dir / "report.md").is_file())
             self.assertEqual(len((run_dir / "details.jsonl").read_text().splitlines()), 56)
 
@@ -416,10 +504,11 @@ class DecisionContractTests(unittest.TestCase):
             results = Path(temporary_directory) / "results"
             with patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}):
                 code = run_decision_suite(config, results, transport=transport)
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 2)
             summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
-            self.assertEqual(summary["execution_status"], "SUCCESS")
-            self.assertEqual(summary["evaluation_status"], "FAIL")
+            self.assertEqual(summary["execution_status"], "PARTIAL")
+            self.assertEqual(summary["evaluation_status"], "INCONCLUSIVE")
+            self.assertEqual(summary["quality_judgment"], "INCONCLUSIVE")
             self.assertEqual(summary["phases"]["smoke"]["schema_failures"], 1)
             self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
             self.assertTrue(
@@ -465,6 +554,100 @@ class DecisionContractTests(unittest.TestCase):
         self.assertEqual(judgment["synchronous"], "NOT_PROMISING")
         self.assertEqual(judgment["asynchronous"], "INCONCLUSIVE")
         self.assertEqual(judgment["production_adoption"], "NOT_DECIDED")
+
+    def test_slow_golden_is_not_promising_in_usage_or_overall_judgment(self):
+        judgment = _usage_judgment(
+            {
+                "correct": 6,
+                "completed": 6,
+                "schema_failures": 0,
+                "timeouts": 0,
+                "warm_p50_ms": 100,
+            },
+            {
+                "completed": 50,
+                "schema_failures": 0,
+                "timeouts": 0,
+                "warm_p50_ms": 3000.1,
+                "thresholds": {
+                    "0.5": {
+                        "accepted": 50,
+                        "accepted_errors": 0,
+                        "coverage": 1.0,
+                        "accuracy": 1.0,
+                    },
+                },
+            },
+        )
+        self.assertEqual(judgment["synchronous"], "NOT_PROMISING")
+        self.assertEqual(judgment["asynchronous"], "NOT_PROMISING")
+
+    def test_slow_golden_summary_and_usage_judgments_agree(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = self._approved_fixture_config(temporary_directory)
+            results = Path(temporary_directory) / "results"
+
+            def phase_rows(model_id, phase, dataset, *args, **kwargs):
+                count = 6 if phase == "smoke" else 50
+                rows = [
+                    {
+                        "model": model_id,
+                        "case_id": f"{phase}-{index}",
+                        "phase": phase,
+                        "pass": 1,
+                        "correct": True,
+                        "expected": "review",
+                        "prediction": "review",
+                        "confidence": 0.99,
+                        "latency_ms": 100,
+                        "execution_status": "SUCCESS",
+                    }
+                    for index in range(count)
+                ]
+                summary = {
+                    "requests": 3 if phase == "smoke" else 50,
+                    "decisions": count,
+                    "schema_failures": 0,
+                    "timeouts": 0,
+                    "completed": count,
+                    "correct": count,
+                    "warm_p50_ms": 100 if phase == "smoke" else 3000.1,
+                    "safety_stop_reason": None,
+                    "thresholds": (
+                        {
+                            "0.5": {
+                                "accepted": 50,
+                                "accepted_errors": 0,
+                                "coverage": 1.0,
+                                "accuracy": 1.0,
+                            },
+                        }
+                        if phase == "golden"
+                        else {}
+                    ),
+                }
+                return rows, summary
+
+            with (
+                patch("decision_benchmark.benchmark_tools._read_host", return_value={"host": "fixture"}),
+                patch("decision_benchmark._resource_state", return_value={
+                    "mem_available_bytes": 32 * 1024**3,
+                    "swap_used_bytes": 0,
+                }),
+                patch("decision_benchmark._phase_rows", side_effect=phase_rows),
+            ):
+                self.assertEqual(
+                    run_decision_suite(
+                        config,
+                        results,
+                        transport=lambda *args, **kwargs: {"answers": {"warmup": {}}},
+                    ),
+                    0,
+                )
+            summary = json.loads(next(results.iterdir()).joinpath("summary.json").read_text())
+            self.assertEqual(summary["evaluation_status"], "FAIL")
+            self.assertEqual(summary["usage_judgment"]["synchronous"], "NOT_PROMISING")
+            self.assertEqual(summary["usage_judgment"]["asynchronous"], "NOT_PROMISING")
 
     def test_late_mock_response_is_timeout_and_is_never_scored_or_retried(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -635,18 +818,68 @@ class DecisionContractTests(unittest.TestCase):
             self.assertEqual(summary["phases"]["smoke"]["safety_stop_reason"], "swap use increased continuously")
             self.assertEqual(summary["phases"]["golden"]["status"], "NOT_RUN")
 
-    def _request(self, response_status=200, response_body=b'{"answers":{}}', delay=0):
+    def _request(
+        self,
+        response_status=200,
+        response_body=b'{"answers":{}}',
+        delay=0,
+        *,
+        header_delay=0,
+        content_length=None,
+    ):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if header_delay:
+                    time.sleep(header_delay)
                 self.send_response(response_status)
-                self.send_header("Content-Length", str(len(response_body)))
+                self.send_header(
+                    "Content-Length",
+                    str(len(response_body) if content_length is None else content_length),
+                )
                 if 300 <= response_status < 400:
                     self.send_header("Location", "http://example.com/")
                 self.end_headers()
                 if delay:
                     time.sleep(delay)
-                self.wfile.write(response_body)
+                try:
+                    self.wfile.write(response_body)
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_port}/v1/systemone"
+
+    def _health_request(
+        self,
+        *,
+        header_delay=0,
+        body_delay=0,
+        content_length=None,
+    ):
+        body = b"healthy"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if header_delay:
+                    time.sleep(header_delay)
+                self.send_response(200)
+                self.send_header(
+                    "Content-Length",
+                    str(len(body) if content_length is None else content_length),
+                )
+                self.end_headers()
+                if body_delay:
+                    time.sleep(body_delay)
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
 
             def log_message(self, *args):
                 pass
@@ -688,6 +921,46 @@ class DecisionContractTests(unittest.TestCase):
                         timeout_seconds=1,
                         max_response_bytes=100,
                     )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+
+    def test_request_deadline_bounds_slow_headers_and_body(self):
+        for delay_kind in ("headers", "body"):
+            server, thread, url = self._request(
+                header_delay=0.05 if delay_kind == "headers" else 0,
+                delay=0.05 if delay_kind == "body" else 0,
+            )
+            try:
+                with self.subTest(delay_kind=delay_kind), self.assertRaises(TimeoutError):
+                    request_json(
+                        url,
+                        {},
+                        deadline=time.monotonic() + 0.01,
+                        timeout_seconds=1,
+                        max_response_bytes=100,
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=1)
+
+    def test_request_rejects_incomplete_content_length_body(self):
+        body = b'{"answers":{}}'
+        server, thread, url = self._request(
+            response_body=body,
+            content_length=len(body) + 5,
+        )
+        try:
+            with self.assertRaises((RuntimeError, ValueError, OSError)):
+                request_json(
+                    url,
+                    {},
+                    deadline=time.monotonic() + 1,
+                    timeout_seconds=1,
+                    max_response_bytes=100,
+                )
         finally:
             server.shutdown()
             server.server_close()

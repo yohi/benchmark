@@ -80,11 +80,15 @@ Runs are written without overwriting to `results/<run-id>/` with `summary.json`,
 `details.jsonl`, and `report.md`. `execution_status` describes whether
 measurement ran; `evaluation_status` describes the deterministic quality
 result. A valid measurement with model failures is `SUCCESS` / `FAIL` and exits
-0. A block, timeout, or incomplete run exits nonzero. Mock tests are offline
-and do not count as LFM3 measurements:
+0. A schema-invalid response is unscorable and recorded as `PARTIAL` /
+`INCONCLUSIVE`; it does not count as a successful evaluation. A block, timeout,
+or incomplete run exits nonzero. Fixture-injected Decision runs are labeled
+`measurement_source: fixture` and are excluded from regression comparisons;
+Decision runs with missing or unknown provenance are reference-only. Offline
+mock tests do not count as runtime measurements:
 
-Offline comparison is judged only when both runs completed all six cases and
-their required model, dataset, policy, runtime, stable host, and backend
+Offline Tools comparison is judged only when both runs completed all six cases
+and their required model, dataset, policy, runtime, stable host, and backend
 identities are known and equal. Transient memory readings are not host
 identity; an unknown backend or incomplete run is `REFERENCE_ONLY`.
 

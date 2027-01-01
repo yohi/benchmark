@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
+import benchmark_tools
 from benchmark_tools import (
     _DeadlineHTTPConnection,
     OllamaClient,
@@ -94,6 +95,90 @@ class ToolEvaluationTests(unittest.TestCase):
 
 
 class RunAndCompareTests(unittest.TestCase):
+    def test_latest_run_symlink_is_rejected_before_loading_external_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            outside = Path(directory) / "outside-run"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "summary.json").write_text("{}", encoding="utf-8")
+            (outside / "details.jsonl").write_text("", encoding="utf-8")
+            (root / "latest").symlink_to(outside, target_is_directory=True)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(main(["compare", "--results", str(root)]), 2)
+
+    def test_report_symlink_is_rejected_before_writing_outside_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            run_dir = root / "run-1"
+            outside = Path(directory) / "outside-report.md"
+            run_dir.mkdir(parents=True)
+            (run_dir / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run-1",
+                        "suite_id": "lfm3-structured-tools-v1",
+                        "execution_status": "SUCCESS",
+                        "evaluation_status": "PASS",
+                        "counts": {"passed": 6, "failed": 0, "not_run": 0},
+                        "metrics": {
+                            "p50_ms": 1,
+                            "p95_ms": 1,
+                            "input_tokens_per_second": None,
+                            "output_tokens_per_second": None,
+                            "prompt_processing_seconds": None,
+                            "model_load_seconds": None,
+                            "cpu": "UNKNOWN",
+                        },
+                        "identity": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (run_dir / "details.jsonl").write_text("", encoding="utf-8")
+            outside.write_text("preserve this report\n", encoding="utf-8")
+            (run_dir / "report.md").symlink_to(outside)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(main(["report", "--results", str(root)]), 2)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "preserve this report\n")
+
+    def test_summary_and_details_symlinks_are_rejected_before_loading(self):
+        for linked_name in ("summary.json", "details.jsonl"):
+            with self.subTest(linked_name=linked_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "results"
+                run_dir = root / "run-1"
+                run_dir.mkdir(parents=True)
+                outside = Path(directory) / f"outside-{linked_name}"
+                outside.write_text("{}\n", encoding="utf-8")
+                for name in ("summary.json", "details.jsonl"):
+                    artifact = run_dir / name
+                    if name == linked_name:
+                        artifact.symlink_to(outside)
+                    elif name == "summary.json":
+                        artifact.write_text("{}", encoding="utf-8")
+                    else:
+                        artifact.write_text("", encoding="utf-8")
+                with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                    self.assertEqual(main(["compare", "--results", str(root)]), 2)
+
+    def test_baseline_run_symlink_is_rejected_before_loading_external_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results"
+            latest = root / "latest"
+            outside = Path(directory) / "outside-baseline"
+            latest.mkdir(parents=True)
+            outside.mkdir()
+            (latest / "summary.json").write_text("{}", encoding="utf-8")
+            (latest / "details.jsonl").write_text("", encoding="utf-8")
+            (outside / "summary.json").write_text("{}", encoding="utf-8")
+            (outside / "details.jsonl").write_text("", encoding="utf-8")
+            (root / "baseline").symlink_to(outside, target_is_directory=True)
+            with patch.object(benchmark_tools, "RESULTS_ROOT", root):
+                self.assertEqual(
+                    main(["compare", "--results", str(root), "--baseline", "baseline"]),
+                    2,
+                )
+
     def test_cli_rejects_arbitrary_manifest_path(self):
         with self.assertRaises(SystemExit) as raised:
             main(["benchmark-tools", "--manifest", "/etc/passwd"])
