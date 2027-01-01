@@ -42,6 +42,7 @@ EXPECTED_MODELS = {
 SMOKE_EXPECTED = {"start_key": "ALPHA-7319", "end_key": "OMEGA-4826"}
 SMOKE_PARAGRAPHS = {"1k": 55, "4k": 220}
 MONITOR_INTERVAL_SECONDS = 5.0
+UNLOAD_TIMEOUT_SECONDS = 30.0
 
 
 class SafetyStop(Exception):
@@ -237,18 +238,26 @@ class _ModelRun:
         if type(size) is not int or available - size < minimum:
             raise PermissionError("insufficient memory capacity to load the model safely")
 
-    def unload(self) -> None:
-        """Unload only the model this run loaded (preflight required an empty server)."""
+    def unload(self) -> bool:
+        """Unload only this run's model; True only if /api/ps confirms it is gone."""
+        names = {self.model["tag"], self.model["tag"] + ":latest"}
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + UNLOAD_TIMEOUT_SECONDS
             self.client.chat(
                 {"model": self.model["tag"], "messages": [], "keep_alive": 0, "stream": False},
                 deadline=deadline,
             )
-            while self._loaded(deadline) and time.monotonic() < deadline:
-                time.sleep(0.5)
+            while True:
+                loaded = self.client.request("/api/ps", deadline=deadline).get("models")
+                if not isinstance(loaded, list):
+                    return False
+                if not any(m.get("name") in names for m in loaded):
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.1)
         except Exception:
-            pass  # A model still loaded blocks the next preflight.
+            return False
 
     def request(self, prompt: str, context: int, deadline: float) -> dict[str, Any]:
         payload = {
@@ -354,7 +363,15 @@ class _ModelRun:
         plan = (("cold", "1k"), ("warmup", "warmup"), ("warm", "1k"), ("warm", "4k"))
         for context in self.runtime["context_lengths"]:
             if context != self.runtime["context_lengths"][0]:
-                self.unload()  # Make the next context's cold load a real cold load.
+                # A cold measurement requires a confirmed unload.
+                if not self.unload():
+                    self.rows.append({
+                        "phase": "smoke", "case_id": f"{context}-cold-1k", "context_length": context,
+                        "stage": "cold", "input_id": "1k", "passed": None, "elapsed_ms": None,
+                        "execution_status": "NOT_RUN", "failure_code": "UNLOAD_UNCONFIRMED",
+                        "metrics": {},
+                    })
+                    return "PASS_8K_ONLY"
             for stage, input_id in plan:
                 prompt = "Return exactly OK." if stage == "warmup" else smoke_prompt(input_id)
                 result = self.request(prompt, context, deadline)
@@ -379,7 +396,7 @@ class _ModelRun:
                 self._observe_backend()
         return "PASS"
 
-    def warmup_cases(self) -> None:
+    def warmup_cases(self) -> bool:
         """Reload at the case context so load time is not charged to C01."""
         context = self.runtime["case_context_length"]
         deadline = time.monotonic() + self.runtime["request_timeout_seconds"]
@@ -390,6 +407,7 @@ class _ModelRun:
         self.rows.append({"phase": "warmup", "case_id": "cases-warmup", "passed": None, **result})
         if stop:
             raise SafetyStop(stop)
+        return result["execution_status"] == "SUCCESS" and not result["metrics"]["context_error"]
 
     def case(self, case: dict[str, Any], deadline: float) -> None:
         row: dict[str, Any] = {
@@ -401,30 +419,40 @@ class _ModelRun:
         if time.monotonic() >= deadline:
             self.rows.append({**row, "execution_status": "NOT_RUN", "failure_code": "SUITE_TIMEOUT"})
             return
-        task_deadline = min(deadline, time.monotonic() + self.policy["max_task_seconds"])
+        started = time.monotonic()
+        task_deadline = min(deadline, started + self.policy["max_task_seconds"])
         result = self.request(case["prompt"], self.runtime["case_context_length"], task_deadline)
         content = result.pop("content")
         stop = result.pop("safety_stop")
         attempts = result.pop("tool_call_attempts")
         row.update(result)
+        row["generation_ms"] = result["elapsed_ms"]
         row["output_sha256"] = hashlib.sha256(content.encode()).hexdigest()
         row["tool_call_attempts"] = attempts  # No tools are offered and none are executed.
         if row["execution_status"] == "SUCCESS":
             if case["kind"] == "json":
                 grade = _grade_json(case, content)
             else:
-                grade = self.sandbox.grade(case, _extract_source(content))
+                grade = self.sandbox.grade(case, _extract_source(content), deadline=task_deadline)
             row.update(grade)
-            if row["passed"] is None:  # Unscorable is neither a success nor a failure.
-                row["execution_status"] = "BLOCKED"
+        finished = time.monotonic()
+        row["elapsed_ms"] = round((finished - started) * 1000, 3)
+        if row["execution_status"] == "SUCCESS":
+            if finished > task_deadline:
+                row.update(passed=None, failure_code="TASK_TIMEOUT")
+            if row["passed"] is None:  # Unscored is neither a success nor a failure.
+                source_rejected = row["failure_code"] == "UNVERIFIABLE_SOURCE"
+                row["execution_status"] = "BLOCKED" if source_rejected else "ERROR"
         self.rows.append(row)
         if stop:
             raise SafetyStop(stop)
 
-    def finish(self, status: str, reason: str | None, smoke_status: str) -> dict[str, Any]:
+    def finish(
+        self, status: str, reason: str | None, smoke_status: str, unrun_code: str | None = None
+    ) -> dict[str, Any]:
         """Fill unrun cases and judge this model from its rows."""
         seen = {r["case_id"] for r in self.rows if r["phase"] == "case"}
-        fill = (
+        fill = unrun_code or (
             "SMOKE_8K_FAILED" if smoke_status == "FAIL"
             else {"BLOCKED": "BLOCKED", "UNSUPPORTED": "UNSUPPORTED"}.get(status, "NOT_RUN")
         )
@@ -570,6 +598,7 @@ def run_coding_suite(
     for model in config["models"]:
         run = _ModelRun(config, model, client, (sandbox, code_block), host_reader)
         status, reason, smoke_status, loaded = "RUN", None, "NOT_RUN", False
+        unrun_code, unload_status = None, "NOT_LOADED"
         try:
             if stop_reason:
                 raise PermissionError(f"suite safety stop: {stop_reason}")
@@ -577,10 +606,12 @@ def run_coding_suite(
             loaded = True
             smoke_status = run.smoke()
             if smoke_status != "FAIL":
-                run.warmup_cases()
-                deadline = time.monotonic() + runtime["cases_timeout_seconds"]
-                for case in config["cases"]:
-                    run.case(case, deadline)
+                if run.warmup_cases():
+                    deadline = time.monotonic() + runtime["cases_timeout_seconds"]
+                    for case in config["cases"]:
+                        run.case(case, deadline)
+                else:
+                    unrun_code, reason = "CASE_WARMUP_FAILED", "case warmup failed"
         except SafetyStop as exc:
             status, reason, stop_reason = "BLOCKED", str(exc), str(exc)
         except PermissionError as exc:
@@ -591,8 +622,9 @@ def run_coding_suite(
             status, reason = "ERROR", f"{type(exc).__name__}"
         finally:
             if loaded:
-                run.unload()
-        result = run.finish(status, reason, smoke_status)
+                unload_status = "CONFIRMED" if run.unload() else "UNCONFIRMED"
+        result = run.finish(status, reason, smoke_status, unrun_code)
+        result["unload_status"] = unload_status
         models[model["id"]] = result
         details.extend({"model_id": model["id"], **row} for row in run.rows)
         if run.runtime_version != "UNKNOWN":
@@ -699,7 +731,7 @@ def render_coding_report(summary: dict[str, Any], details: list[dict[str, Any]])
     ]
     lines += table(
         ["Model", "Digest", "Execution", "Evaluation", "Judgment", "Smoke", "Passed/Failed/Not run",
-         "Mutants", "p50 ms", "p95 ms", "Peak system RAM", "Reason"],
+         "Mutants", "p50 ms", "p95 ms", "Peak system RAM", "Unload", "Reason"],
         [
             [
                 model_id, identity.get("model", {}).get(model_id, {}).get("digest"),
@@ -707,7 +739,7 @@ def render_coding_report(summary: dict[str, Any], details: list[dict[str, Any]])
                 item["smoke_status"],
                 "/".join(str(item["counts"][k]) for k in ("passed", "failed", "not_run")),
                 item["mutants_detected"], item["metrics"]["p50_ms"], item["metrics"]["p95_ms"],
-                item["metrics"]["peak_system_ram_bytes"], item["reason"],
+                item["metrics"]["peak_system_ram_bytes"], item.get("unload_status"), item["reason"],
             ]
             for model_id, item in sorted(summary.get("models", {}).items())
         ],
@@ -739,11 +771,11 @@ def render_coding_report(summary: dict[str, Any], details: list[dict[str, Any]])
     )
     lines += ["", "## Cases", ""]
     lines += table(
-        ["Model", "Case", "Execution", "Passed", "Wall ms", "Tests", "Mutants", "Failure"],
+        ["Model", "Case", "Execution", "Passed", "Generation ms", "Task ms", "Tests", "Mutants", "Failure"],
         [
             [
-                r["model_id"], r["case_id"], r["execution_status"], r["passed"], r["elapsed_ms"],
-                r.get("tests_total"), r.get("mutants_detected"), r.get("failure_code"),
+                r["model_id"], r["case_id"], r["execution_status"], r["passed"],
+                r.get("generation_ms"), r["elapsed_ms"], r.get("tests_total"), r.get("mutants_detected"), r.get("failure_code"),
             ]
             for r in details if r["phase"] == "case"
         ],

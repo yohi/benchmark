@@ -16,6 +16,7 @@ import secrets
 import stat
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +33,8 @@ SCRATCH_DIR = "/scratch"
 MAX_TARGET_CALLS = 200
 MAX_ITEMS = 1000
 MAX_NUMBER = 10**12
+# Observation errors that say nothing about the model; such results are never scored.
+UNSCORABLE_ERRORS = frozenset({"TASK_TIMEOUT", "SANDBOX_INFRA_FAILED"})
 CGROUP_PROPERTIES = (
     "MemoryMax=512M", "MemorySwapMax=0", "TasksMax=32", "CPUQuota=100%",
     "RuntimeMaxSec=12",
@@ -120,6 +123,7 @@ def probe():
     }
 
 
+send({"ready": True})
 try:
     if request["mode"] == "probe":
         emit(probe())
@@ -174,6 +178,10 @@ def _fixture_function(source: str, name: str) -> Callable[[Any], Any]:
     return namespace[name]
 
 
+class _Unscorable(Exception):
+    pass
+
+
 def _trusted(path: Path) -> bool:
     try:
         info = path.resolve(strict=True).stat()
@@ -217,10 +225,18 @@ class Sandbox:
         return command
 
     def _run(
-        self, request: dict[str, Any], serve: Callable[[Any], dict[str, Any]] | None = None
+        self,
+        request: dict[str, Any],
+        serve: Callable[[Any], dict[str, Any]] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Return the harness observation, or {"error": ...}. Never runs unsandboxed."""
         nonce = secrets.token_hex(16)
+        wall = WALL_TIMEOUT_SECONDS
+        if deadline is not None:
+            wall = min(wall, deadline - time.monotonic())
+            if wall <= 0:
+                return {"error": "TASK_TIMEOUT"}
         env = {
             key: os.environ[key]
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
@@ -232,7 +248,7 @@ class Sandbox:
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
         except OSError:
-            return {"error": "SANDBOX_START_FAILED"}
+            return {"error": "SANDBOX_INFRA_FAILED"}
         timed_out = threading.Event()
 
         def expire() -> None:
@@ -246,10 +262,11 @@ class Sandbox:
             except (BrokenPipeError, ValueError):
                 pass  # The missing observation is reported below.
 
-        timer = threading.Timer(WALL_TIMEOUT_SECONDS, expire)
+        timer = threading.Timer(wall, expire)
         timer.start()
         observation: dict[str, Any] | None = None
         failure = None
+        ready = False
         try:
             send({**request, "nonce": nonce})
             received = calls = 0
@@ -267,6 +284,11 @@ class Sandbox:
                     reply = None
                 if observation is not None or not isinstance(reply, dict) or reply.get("nonce") != nonce:
                     failure = "INVALID_SANDBOX_OUTPUT"
+                elif not ready:
+                    if set(reply) == {"nonce", "ready"} and reply["ready"] is True:
+                        ready = True
+                    else:
+                        failure = "INVALID_SANDBOX_OUTPUT"
                 elif serve is not None and set(reply) == {"nonce", "call"}:
                     calls += 1
                     if calls > MAX_TARGET_CALLS:
@@ -289,12 +311,16 @@ class Sandbox:
                 process.stdin.close()
             except BrokenPipeError:
                 pass
+        if deadline is not None and time.monotonic() > deadline:
+            return {"error": "TASK_TIMEOUT"}
+        if not ready:
+            # No generated code has run yet, so this cannot be the model's fault.
+            return {"error": "SANDBOX_INFRA_FAILED"}
         if timed_out.is_set():
             return {"error": "TIMEOUT"}
         if failure:
             return {"error": failure}
         if process.returncode != 0:
-            # systemd-run reports its own start failures before the harness speaks.
             return {"error": "PROCESS_FAILED"}
         if observation is None:
             return {"error": "INVALID_SANDBOX_OUTPUT"}
@@ -320,20 +346,46 @@ class Sandbox:
             "limits": list(CGROUP_PROPERTIES),
         }
 
-    def grade(self, case: dict[str, Any], source: str) -> dict[str, Any]:
-        """passed is None when the result could not be scored reliably."""
+    def _scored_run(
+        self,
+        request: dict[str, Any],
+        serve: Callable[[Any], dict[str, Any]] | None,
+        deadline: float | None,
+    ) -> dict[str, Any]:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _Unscorable("TASK_TIMEOUT")
+        observed = self._run(request, serve, deadline=deadline)
+        if observed.get("error") in UNSCORABLE_ERRORS:
+            raise _Unscorable(observed["error"])
+        return observed
+
+    def grade(
+        self, case: dict[str, Any], source: str, deadline: float | None = None
+    ) -> dict[str, Any]:
+        """passed is None when the result could not be scored reliably.
+
+        deadline is an absolute time.monotonic() value shared with the whole task.
+        """
         reason = coding_source_gate.verify_source(source, case["kind"])
         if reason:
             return {"passed": False if reason == "SYNTAX_ERROR" else None, "failure_code": reason}
-        if case["kind"] == "mutation":
-            return self._grade_mutation(case, source)
+        try:
+            if case["kind"] == "mutation":
+                return self._grade_mutation(case, source, deadline)
+            return self._grade_checks(case, source, deadline)
+        except _Unscorable as exc:
+            return {"passed": None, "failure_code": str(exc)}
+
+    def _grade_checks(
+        self, case: dict[str, Any], source: str, deadline: float | None
+    ) -> dict[str, Any]:
         passed_checks = 0
         failure = None
         for check in case["checks"]:
-            observed = self._run({
+            observed = self._scored_run({
                 "mode": "call", "source": source,
                 "function": case["function"], "args": check["args"],
-            })
+            }, None, deadline)
             expected = (
                 {"raised": check["raises"]} if "raises" in check else {"value": check["expected"]}
             )
@@ -352,7 +404,7 @@ class Sandbox:
         }
 
     def _run_tests(
-        self, case: dict[str, Any], source: str, implementation: str
+        self, case: dict[str, Any], source: str, implementation: str, deadline: float | None
     ) -> tuple[dict[str, Any], int, bool]:
         """Return (claim, calls observed, whether behaviour differed from correct)."""
         correct = _fixture_function(case["correct"], case["function"])
@@ -367,7 +419,7 @@ class Sandbox:
             diverged = diverged or repr(answer) != repr(_observe(correct, items))
             return answer
 
-        claim = self._run({"mode": "tests", "source": source}, serve)
+        claim = self._scored_run({"mode": "tests", "source": source}, serve, deadline)
         valid = (
             set(claim) == {"ran", "successful"}
             and type(claim["ran"]) is int and claim["ran"] >= 1
@@ -375,8 +427,10 @@ class Sandbox:
         )
         return (claim if valid else {"error": claim.get("error", "NO_TESTS_OR_INVALID")}), calls, diverged
 
-    def _grade_mutation(self, case: dict[str, Any], source: str) -> dict[str, Any]:
-        claim, calls, _ = self._run_tests(case, source, case["correct"])
+    def _grade_mutation(
+        self, case: dict[str, Any], source: str, deadline: float | None
+    ) -> dict[str, Any]:
+        claim, calls, _ = self._run_tests(case, source, case["correct"], deadline)
         result: dict[str, Any] = {
             "passed": False, "failure_code": None, "tests_total": claim.get("ran"),
             "mutants_detected": 0, "mutants_total": len(case["mutants"]),
@@ -386,7 +440,7 @@ class Sandbox:
             return result
         # A detection needs both a completed failing run and a difference the host itself saw.
         for mutant in case["mutants"]:
-            claim, _, diverged = self._run_tests(case, source, mutant)
+            claim, _, diverged = self._run_tests(case, source, mutant, deadline)
             result["mutants_detected"] += claim.get("successful") is False and diverged
         result["passed"] = result["mutants_detected"] == len(case["mutants"])
         if not result["passed"]:

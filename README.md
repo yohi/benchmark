@@ -87,7 +87,10 @@ Requests send `num_gpu: 0`; the backend is `CPU` only when `/api/ps` reports
 
 Smoke runs per model at 8K, then 16K only if 8K completed: cold (1K), one
 warmup (excluded), warm 1K and warm 4K. A second, excluded warmup reloads 8K
-before the cases. Token counts are whatever Ollama reports (prompt caching can
+before the cases. A context's cold load is measured only after `/api/ps` confirms
+the run's own model is unloaded; otherwise it is `NOT_RUN / UNLOAD_UNCONFIRMED`
+and that context is skipped. If the case warmup fails, none of that model's cases
+(including R01-R03) run (`CASE_WARMUP_FAILED`). Token counts are whatever Ollama reports (prompt caching can
 affect warm input rates); TTFT is not measured (non-streaming) and reasoning
 tokens are unavailable. Peak RAM is system-wide, not per process. DFlash use is
 not verified. Reasoning settings differ per model (`think: true` on/off for
@@ -118,6 +121,15 @@ reported as `BLOCKED / UNVERIFIABLE_SOURCE`, which makes the model
 Limits: this is not a proof against arbitrary adversarial code. The gate relies
 on the reviewed allowlist and CPython behaving as modelled, and the kernel is
 shared. The reported test count is the test process's own claim.
+
+The 5-minute case limit and the suite limit are one absolute deadline shared by
+generation and grading. `generation_ms` is the model request; `elapsed_ms` is the
+whole task and is what the time gate and the sync/async judgment use. A case past
+its deadline is `ERROR / TASK_TIMEOUT` and unscored. A sandbox that fails before
+the harness reports ready is `ERROR / SANDBOX_INFRA_FAILED`, also unscored, so
+neither counts as a model failure or enters a regression comparison. Failures
+after ready are attributed to the generated code, although an external kill at
+that stage cannot be told apart.
 
 Judgment: at least 5 of 6 cases including C01-C03, each successful task within
 300 s, and no sustained swap growth. `SYNC_WORKER_CANDIDATE` additionally needs

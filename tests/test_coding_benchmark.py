@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -84,7 +85,7 @@ class FakeSandbox:
     def identity(self):
         return {"kind": "fake"}
 
-    def grade(self, case, source):
+    def grade(self, case, source, deadline=None):
         self.executed.append(case["id"])
         return {"passed": source == GOOD[case["id"]].strip() + "\n", "failure_code": None}
 
@@ -572,7 +573,7 @@ class SourceGateTests(unittest.TestCase):
 class UnscorableRowTests(CodingSuiteCase):
     def test_unscorable_case_is_neither_pass_nor_fail(self):
         class Unverifiable(FakeSandbox):
-            def grade(self, case, source):
+            def grade(self, case, source, deadline=None):
                 if case["id"] == "C02":
                     return {"passed": None, "failure_code": "UNVERIFIABLE_SOURCE"}
                 return super().grade(case, source)
@@ -609,10 +610,10 @@ class OuterGraderTests(unittest.TestCase):
         baseline_then_forged = iter([({"ran": 1, "successful": True}, [[]])])
         real = self.sandbox._run
 
-        def run(request, serve=None):
+        def run(request, serve=None, deadline=None):
             canned = next(baseline_then_forged, None)
             if canned is None:
-                return real(request, serve)
+                return real(request, serve, deadline)
             for items in canned[1]:
                 serve(items)
             return canned[0]
@@ -652,6 +653,224 @@ class OuterGraderTests(unittest.TestCase):
         before = coding_benchmark.CONFIG.read_bytes()
         self.assertTrue(self.grade("C01", source)["passed"])
         self.assertEqual(coding_benchmark.CONFIG.read_bytes(), before)
+
+
+# A synthetic sandbox boundary: speaks the harness protocol and runs no candidate code.
+STUB = """
+import json, sys, time
+mode = sys.argv[1]
+request = json.loads(sys.stdin.readline())
+def send(**message):
+    print(json.dumps({"nonce": request["nonce"], **message}), flush=True)
+if mode == "dies-before-ready":
+    sys.exit(1)
+if mode == "data-before-ready":
+    send(data={"value": [3, 1, 2], "args_after": request["args"]})
+    sys.exit(0)
+send(ready=True)
+if mode == "dies-after-ready":
+    sys.exit(3)
+if mode == "hangs":
+    time.sleep(30)
+if mode == "answers":
+    send(data={"value": [], "args_after": request["args"]})
+"""
+
+
+def stub(sandbox, mode):
+    return patch.object(sandbox, "_command", return_value=[sys.executable, "-c", STUB, mode])
+
+
+class TaskDeadlineTests(CodingSuiteCase):
+    def timed_run(self, response_seconds, grading_seconds):
+        clock = [0.0]
+        prompts = {c["prompt"] for c in coding_benchmark.load_coding_config()["cases"]}
+
+        class Client(FakeClient):
+            def chat(self, payload, **kwargs):
+                if payload.get("messages") and payload["messages"][0]["content"] in prompts:
+                    clock[0] += response_seconds
+                return super().chat(payload, **kwargs)
+
+        class Grader(FakeSandbox):
+            def grade(self, case, source, deadline=None):
+                clock[0] += grading_seconds
+                return super().grade(case, source)
+
+        with patch.object(coding_benchmark.time, "monotonic", lambda: clock[0]):
+            return self.run_suite(client=Client(), sandbox=Grader())
+
+    def test_grading_that_overruns_the_task_deadline_is_not_scored(self):
+        summary = self.timed_run(299, 2)
+        row = self.rows()["C01"]
+        self.assertEqual(
+            (row["execution_status"], row["passed"], row["failure_code"]),
+            ("ERROR", None, "TASK_TIMEOUT"),
+        )
+        self.assertEqual((row["generation_ms"], row["elapsed_ms"]), (299000, 301000))
+        self.assertTrue(self.rows()["R01"]["passed"])
+        self.assertEqual(summary["evaluation_status"], "INCONCLUSIVE")
+
+    def test_grading_inside_the_task_deadline_passes_and_is_timed(self):
+        summary = self.timed_run(299, 0.5)
+        row = self.rows()["C01"]
+        self.assertEqual((row["passed"], row["generation_ms"], row["elapsed_ms"]),
+                         (True, 299000, 299500))
+        self.assertEqual(summary["evaluation_status"], "PASS")
+
+    def test_usage_judgment_uses_the_whole_task(self):
+        for grading, usage in ((2, "ASYNC_WORKER_CANDIDATE"), (0.5, "SYNC_WORKER_CANDIDATE")):
+            summary = self.timed_run(29, grading)
+            self.assertEqual(summary["models"]["cascade-3"]["usage_judgment"], usage)
+
+    def test_expired_deadline_starts_no_sandbox_run(self):
+        sandbox = coding_sandbox.Sandbox()
+        cases = coding_benchmark.load_coding_config()["cases"]
+        with patch.object(sandbox, "_run", side_effect=AssertionError("started")):
+            for case, source in ((cases[0], UNIQUE), (cases[2], TESTS)):
+                grade = sandbox.grade(case, source, deadline=time.monotonic() - 1)
+                self.assertEqual((grade["passed"], grade["failure_code"]), (None, "TASK_TIMEOUT"))
+
+    def test_deadline_shortens_a_running_sandbox(self):
+        sandbox = coding_sandbox.Sandbox()
+        case = coding_benchmark.load_coding_config()["cases"][0]
+        started = time.monotonic()
+        with stub(sandbox, "hangs"):
+            grade = sandbox.grade(case, UNIQUE, deadline=started + 1)
+        self.assertEqual((grade["passed"], grade["failure_code"]), (None, "TASK_TIMEOUT"))
+        self.assertLess(time.monotonic() - started, 8)
+
+
+class ModelStatePreconditionTests(CodingSuiteCase):
+    def cold_16k(self):
+        return [r for r in self.details
+                if r["model_id"] == "cascade-3" and r["case_id"] == "16384-cold-1k"]
+
+    def assert_16k_not_measured(self, client):
+        with patch.object(coding_benchmark, "UNLOAD_TIMEOUT_SECONDS", 0.2):
+            summary = self.run_suite(client=client)
+        self.assertEqual([(r["execution_status"], r["failure_code"]) for r in self.cold_16k()],
+                         [("NOT_RUN", "UNLOAD_UNCONFIRMED")])
+        self.assertNotIn(16384, [p["options"]["num_ctx"] for p in client.chats
+                                 if p["model"] == "nemotron-cascade-3"])
+        model = summary["models"]["cascade-3"]
+        self.assertEqual((model["smoke_status"], model["unload_status"]),
+                         ("PASS_8K_ONLY", "UNCONFIRMED"))
+
+    def test_failed_unload_skips_the_16k_cold_measurement(self):
+        class Client(FakeClient):
+            def chat(self, payload, **kwargs):
+                if payload.get("keep_alive") == 0:
+                    raise RuntimeError("refused")
+                return super().chat(payload, **kwargs)
+
+        self.assert_16k_not_measured(Client())
+
+    def test_ignored_unload_skips_the_16k_cold_measurement(self):
+        class Client(FakeClient):
+            def chat(self, payload, **kwargs):
+                if payload.get("keep_alive") == 0:
+                    return {"done": True}
+                return super().chat(payload, **kwargs)
+
+        self.assert_16k_not_measured(Client())
+
+    def test_unreadable_model_list_is_not_confirmation(self):
+        class Client(FakeClient):
+            unloading = False
+
+            def chat(self, payload, **kwargs):
+                if payload.get("keep_alive") == 0:
+                    self.unloading = True
+                return super().chat(payload, **kwargs)
+
+            def request(self, path, payload=None, **kwargs):
+                if path == "/api/ps" and self.unloading:
+                    return {}
+                return super().request(path, payload, **kwargs)
+
+        with patch.object(coding_benchmark, "UNLOAD_TIMEOUT_SECONDS", 0.2):
+            self.run_suite(client=Client())
+        self.assertEqual(self.cold_16k()[0]["failure_code"], "UNLOAD_UNCONFIRMED")
+
+    def test_confirmed_unload_measures_16k_and_touches_only_the_own_tag(self):
+        unloaded = []
+
+        class Client(FakeClient):
+            def chat(self, payload, **kwargs):
+                if payload.get("keep_alive") == 0:
+                    unloaded.append(payload["model"])
+                return super().chat(payload, **kwargs)
+
+        summary = self.run_suite(client=Client())
+        self.assertEqual(self.cold_16k()[0]["execution_status"], "SUCCESS")
+        self.assertEqual(summary["models"]["cascade-3"]["unload_status"], "CONFIRMED")
+        self.assertEqual(set(unloaded), {"nemotron-cascade-3", "muse-glimmer-1.5:30b"})
+
+    def test_failed_case_warmup_runs_no_case(self):
+        class Client(FakeClient):
+            warmups = 0
+
+            def chat(self, payload, **kwargs):
+                messages = payload.get("messages")
+                if messages and messages[0]["content"] == "Return exactly OK.":
+                    self.warmups += 1
+                    if self.warmups % 3 == 0:  # two smoke warmups, then the case warmup
+                        raise TimeoutError("warmup")
+                return super().chat(payload, **kwargs)
+
+        summary = self.run_suite(client=Client())
+        self.assertEqual({r["failure_code"] for r in self.rows().values()}, {"CASE_WARMUP_FAILED"})
+        self.assertEqual({r["execution_status"] for r in self.rows().values()}, {"NOT_RUN"})
+        self.assertEqual((summary["execution_status"], summary["evaluation_status"]),
+                         ("PARTIAL", "NOT_EVALUATED"))
+        self.assertIn("warmup", summary["models"]["cascade-3"]["reason"])
+
+
+class SandboxAttributionTests(CodingSuiteCase):
+    def setUp(self):
+        super().setUp()
+        self.grader = coding_sandbox.Sandbox()
+        self.cases = coding_benchmark.load_coding_config()["cases"]
+
+    def grade(self, mode):
+        with stub(self.grader, mode):
+            grade = self.grader.grade(self.cases[0], UNIQUE)
+        return grade["passed"], grade["failure_code"]
+
+    def test_failure_before_the_harness_is_ready_is_not_a_model_failure(self):
+        for mode in ("dies-before-ready", "data-before-ready"):
+            self.assertEqual(self.grade(mode), (None, "SANDBOX_INFRA_FAILED"), mode)
+        with patch.object(self.grader, "_command", return_value=["/nonexistent"]):
+            grade = self.grader.grade(self.cases[0], UNIQUE)
+        self.assertEqual((grade["passed"], grade["failure_code"]), (None, "SANDBOX_INFRA_FAILED"))
+
+    def test_failure_after_ready_is_a_model_failure(self):
+        self.assertEqual(self.grade("dies-after-ready"), (False, "PROCESS_FAILED"))
+        self.assertEqual(self.grade("answers"), (False, "TEST_FAILED"))
+
+    def test_infrastructure_failure_during_a_mutant_run_is_unscored(self):
+        def run(request, serve=None, deadline=None, calls=[]):
+            calls.append(request)
+            if len(calls) == 1:
+                serve([])
+                return {"ran": 4, "successful": True}
+            return {"error": "SANDBOX_INFRA_FAILED"}
+
+        with patch.object(self.grader, "_run", side_effect=run):
+            grade = self.grader.grade(self.cases[2], TESTS)
+        self.assertEqual((grade["passed"], grade["failure_code"]), (None, "SANDBOX_INFRA_FAILED"))
+
+    def test_unscored_infrastructure_row_is_excluded_from_scores(self):
+        class Broken(FakeSandbox):
+            def grade(self, case, source, deadline=None):
+                return {"passed": None, "failure_code": "SANDBOX_INFRA_FAILED"}
+
+        summary = self.run_suite(sandbox=Broken())
+        self.assertEqual(self.rows()["C01"]["execution_status"], "ERROR")
+        self.assertTrue(self.rows()["R01"]["passed"])
+        self.assertEqual(summary["counts"], {"passed": 6, "failed": 0, "not_run": 6})
+        self.assertEqual(summary["evaluation_status"], "INCONCLUSIVE")
 
 
 if __name__ == "__main__":
