@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -10,6 +12,37 @@ from pathlib import Path
 from unittest.mock import patch
 
 import retrieval_benchmark
+
+# The committed default registry. benchmark-retrieval.json may carry local,
+# owner-approved pins, so tests that need "nothing approved" read this instead.
+UNAPPROVED_REGISTRY = Path(__file__).with_name("fixtures") / "benchmark-retrieval.unapproved.json"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REGISTRY_NAME = "benchmark-retrieval.json"
+
+
+def run_git(root, *args):
+    # Inherited GIT_* variables could point Git at another repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_CEILING_DIRECTORIES"] = str(Path(root).resolve().parent)
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, env=env, timeout=30
+    ).stdout
+
+
+def assert_committed_registry_unapproved(root):
+    """Reject owner approvals in the registry blobs at HEAD and in the index."""
+    for label, spec in (("HEAD", f"HEAD:{REGISTRY_NAME}"), ("index", f":{REGISTRY_NAME}")):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, REGISTRY_NAME)
+            path.write_bytes(run_git(root, "cat-file", "blob", spec))
+            # load_registry already rejects identity pins on unapproved entries.
+            config = retrieval_benchmark.load_registry(path)
+        models = [model["id"] for model in config["models"] if model["approved"]]
+        corpus = config["corpus"]["owner_approved_complete"]
+        if models or corpus:
+            raise AssertionError(
+                f"{label} {REGISTRY_NAME} carries owner approval: models={models}, corpus={corpus}"
+            )
 
 
 def make_manifest(source_revision, chunks):
@@ -27,7 +60,7 @@ def make_manifest(source_revision, chunks):
 
 class RetrievalContractTests(unittest.TestCase):
     def test_registry_keeps_all_models_unapproved_without_pinned_identity(self):
-        registry = retrieval_benchmark.load_registry()
+        registry = retrieval_benchmark.load_registry(UNAPPROVED_REGISTRY)
 
         self.assertEqual(
             {model["id"] for model in registry["models"]},
@@ -1286,7 +1319,7 @@ class RetrievalContractTests(unittest.TestCase):
         self.assertEqual(identity["max_length"], 256)
 
     def test_reranking_releases_prior_adapter_before_next_resource_check(self):
-        config = retrieval_benchmark.load_registry()
+        config = retrieval_benchmark.load_registry(UNAPPROVED_REGISTRY)
         approved = {"horizon-multilingual-reranker-small", "bge-v2-m3-onnx-fp32"}
         for model in config["models"]:
             if model["id"] in approved:
@@ -1427,6 +1460,225 @@ class RetrievalContractTests(unittest.TestCase):
         self.assertIn("| PASS | PASS | 1.0 | 12.5 |", report)
         self.assertIn("| embedding | BLOCKED", report)
         self.assertIn("corpus is unavailable", report)
+
+
+class FixedWorkloadTests(unittest.TestCase):
+    """load_fixed_workload against the capture format real_search.benchmark writes."""
+
+    def setUp(self):
+        from real_search import benchmark as real_search
+
+        self.real_search = real_search
+        self.cases = real_search.load_cases()["cases"]
+        self.sources = {}
+        for case in self.cases:
+            lines = self.sources.setdefault(case["path"], [])
+            lines.extend([""] * (case["line"] - len(lines)))
+            lines[case["line"] - 1] = case["anchor"]
+
+    def capture(self):
+        return {
+            "schema": 1,
+            "status": "CAPTURED_OWNER_ATTESTED_RUNTIME",
+            "source_commit": retrieval_benchmark.NEXUS_SOURCE_REVISION,
+            "cases_sha256": retrieval_benchmark.CASE_SHA256,
+            "runtime_attestation": "test",
+            "queries": [
+                {
+                    "id": case["id"],
+                    "retrieval_ms": 1.0,
+                    "candidates": [{"file": case["path"], "content": case["anchor"]}],
+                }
+                for case in self.cases
+            ],
+        }
+
+    def load(self, capture, cases=None):
+        def read(path):
+            return "\n".join(self.sources[path])
+
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "capture.json").write_text(
+                json.dumps(capture, ensure_ascii=False), encoding="utf-8"
+            )
+            with (
+                patch.object(retrieval_benchmark, "_asset_root", return_value=Path(root)),
+                patch.object(self.real_search, "verify_repo"),
+                patch.object(self.real_search, "source_reader", return_value=read),
+                patch.object(
+                    self.real_search,
+                    "regenerated_import_reader",
+                    return_value=lambda path, source: frozenset(),
+                ),
+                patch.object(
+                    self.real_search,
+                    "load_cases",
+                    return_value={"cases": self.cases if cases is None else cases},
+                ),
+            ):
+                return retrieval_benchmark.load_fixed_workload(
+                    Path(root), {"capture_path": "capture.json"}
+                )
+
+    def test_query_text_comes_from_the_fixed_cases(self):
+        cases, workload = self.load(self.capture())
+
+        self.assertEqual(len(workload), 30)
+        self.assertEqual(
+            [(row["case"]["id"], row["query"]) for row in workload],
+            [(case["id"], case["query"]) for case in cases],
+        )
+
+    def test_capture_query_equal_to_the_case_query_is_accepted(self):
+        capture = self.capture()
+        for row, case in zip(capture["queries"], self.cases):
+            row["query"] = case["query"]
+
+        _, workload = self.load(capture)
+
+        self.assertEqual(workload[0]["query"], self.cases[0]["query"])
+
+    def test_capture_query_that_differs_from_the_case_query_is_rejected(self):
+        for value in ("different text", "", None, 7):
+            capture = self.capture()
+            for row, case in zip(capture["queries"], self.cases):
+                row["query"] = case["query"]
+            capture["queries"][3]["query"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.load(capture)
+
+    def test_case_query_must_be_non_blank_text(self):
+        for value in ("", "   ", None, 7):
+            cases = [dict(case) for case in self.cases]
+            cases[0]["query"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.load(self.capture(), cases=cases)
+
+    def test_capture_rows_must_match_case_ids_order_and_count(self):
+        reordered, short, extra = self.capture(), self.capture(), self.capture()
+        reordered["queries"][:2] = reversed(reordered["queries"][:2])
+        short["queries"].pop()
+        extra["queries"].append(dict(extra["queries"][-1]))
+        for name, capture in (("reordered", reordered), ("short", short), ("extra", extra)):
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.load(capture)
+
+    def test_source_anchor_check_still_applies(self):
+        case = self.cases[0]
+        self.sources[case["path"]][case["line"] - 1] = "something else"
+        capture = self.capture()
+        for row in capture["queries"]:
+            row["candidates"] = []
+
+        with self.assertRaises(ValueError):
+            self.load(capture)
+
+class CommittedRegistryTests(unittest.TestCase):
+    """The registry tracked by Git must not carry owner approvals or identity pins.
+
+    Local, unstaged approvals in the working tree are allowed and never read.
+    """
+
+    def test_committed_default_registry_stays_unapproved(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("UNVERIFIED: no Git metadata, committed registry was not checked")
+        assert_committed_registry_unapproved(REPO_ROOT)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+
+    def registry(self):
+        return json.loads(UNAPPROVED_REGISTRY.read_text(encoding="utf-8"))
+
+    def approved_registry(self):
+        config = self.registry()
+        model = next(m for m in config["models"] if m["id"] == "bge-m3")
+        model.update(approved=True, tag="bge-m3", digest="sha256:" + "a" * 64)
+        return config
+
+    def write(self, config):
+        (self.repo / REGISTRY_NAME).write_text(json.dumps(config), encoding="utf-8")
+
+    def stage(self, config):
+        self.write(config)
+        run_git(self.repo, "add", REGISTRY_NAME)
+
+    def commit(self, config):
+        self.stage(config)
+        run_git(
+            self.repo,
+            "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "commit", "-q", "-m", "synthetic",
+        )
+
+    def init_repo(self):
+        run_git(self.repo, "init", "-q")
+        self.commit(self.registry())
+
+    def test_unstaged_local_approval_does_not_change_the_result(self):
+        self.init_repo()
+        self.write(self.approved_registry())
+
+        assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_approval_is_rejected(self):
+        self.init_repo()
+        self.commit(self.approved_registry())
+
+        with self.assertRaisesRegex(AssertionError, "HEAD"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_staged_approval_is_rejected(self):
+        self.init_repo()
+        self.stage(self.approved_registry())
+
+        with self.assertRaisesRegex(AssertionError, "index"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_approval_is_rejected_even_with_a_staged_revert(self):
+        self.init_repo()
+        self.commit(self.approved_registry())
+        self.stage(self.registry())
+
+        with self.assertRaisesRegex(AssertionError, "HEAD"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_identity_pin_without_approval_is_rejected(self):
+        self.init_repo()
+        config = self.registry()
+        config["models"][0]["sha256"] = "a" * 64
+        self.commit(config)
+
+        with self.assertRaisesRegex(ValueError, "must not pin"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_committed_corpus_approval_is_rejected(self):
+        self.init_repo()
+        config = self.registry()
+        config["corpus"] = {
+            "manifest_path": "manifest.json",
+            "manifest_sha256": "b" * 64,
+            "owner_approved_complete": True,
+        }
+        self.commit(config)
+
+        with self.assertRaisesRegex(AssertionError, "corpus=True"):
+            assert_committed_registry_unapproved(self.repo)
+
+    def test_missing_git_metadata_is_reported_as_unverified(self):
+        with patch(f"{__name__}.REPO_ROOT", self.repo):
+            with self.assertRaisesRegex(unittest.SkipTest, "UNVERIFIED"):
+                self.test_committed_default_registry_stays_unapproved()
+
+    def test_broken_git_metadata_fails_instead_of_skipping(self):
+        (self.repo / ".git").mkdir()
+
+        with patch(f"{__name__}.REPO_ROOT", self.repo):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.test_committed_default_registry_stays_unapproved()
 
 
 if __name__ == "__main__":
