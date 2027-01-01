@@ -498,6 +498,20 @@ class RetrievalContractTests(unittest.TestCase):
             summary["sub_suites"]["embedding"]["reason"],
         )
 
+    def test_resource_stopped_sub_suite_uses_fixed_case_count(self):
+        stopped = retrieval_benchmark._resource_stopped_sub_suite(
+            "reranking",
+            {
+                "policy": {"reranking": {"case_count": 1}},
+                "models": [{"id": "student-v2"}],
+            },
+            "synthetic resource stop",
+        )
+
+        model = stopped["models"]["student-v2"]
+        self.assertEqual(model["not_run_cases"], 30)
+        self.assertEqual(len(model["details"]), 30)
+
     def test_embedding_model_resource_stop_keeps_completed_case_and_marks_rest_unrun(self):
         cases = [
             {"id": f"Q{i:02}", "path": f"src/{i}.py", "anchor": f"anchor-{i}", "query": f"q{i}"}

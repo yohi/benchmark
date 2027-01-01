@@ -1619,7 +1619,7 @@ def _resource_stopped_sub_suite(
         if name == "reranking"
         else {"embeddinggemma-2-270m-q8_0-text", "bge-m3"}
     )
-    cases = [{"id": f"Q{index:02}"} for index in range(config["policy"][name]["case_count"])]
+    cases = [{"id": f"Q{index:02}"} for index in range(30)]
     models = {}
     for model in config["models"]:
         if model["id"] not in ids:
