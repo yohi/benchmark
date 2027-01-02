@@ -74,17 +74,18 @@ if (!isInside(outputRoot, outDir)) {
 }
 const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
 
-// Each git invocation has a fixed argument list; only validated values (repo, sha, path
-// from ls-tree) are interpolated, and no caller-supplied argument list is forwarded.
-const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: 1 << 30 } as const;
+// CLI values never enter git's argument list: the repository is selected with `cwd`, and
+// the pinned commit is verified as HEAD before any listing, so git runs with literal
+// arguments (and repository-derived paths only for `git show`).
+const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: 1 << 30, cwd: repo } as const;
 const gitRevParseHead = (): string =>
-  execFileSync(GIT_BINARY, ['-C', repo, 'rev-parse', 'HEAD'], GIT_OPTIONS);
+  execFileSync(GIT_BINARY, ['rev-parse', 'HEAD'], GIT_OPTIONS);
 const gitStatusPorcelain = (): string =>
-  execFileSync(GIT_BINARY, ['-C', repo, 'status', '--porcelain'], GIT_OPTIONS);
+  execFileSync(GIT_BINARY, ['status', '--porcelain'], GIT_OPTIONS);
 const gitLsTreeNames = (): string =>
-  execFileSync(GIT_BINARY, ['-C', repo, 'ls-tree', '-r', '--name-only', '-z', sha], GIT_OPTIONS);
+  execFileSync(GIT_BINARY, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'], GIT_OPTIONS);
 const gitShowFile = (rel: string): string =>
-  execFileSync(GIT_BINARY, ['-C', repo, 'show', `${sha}:${rel}`], GIT_OPTIONS);
+  execFileSync(GIT_BINARY, ['show', `HEAD:${rel}`], GIT_OPTIONS);
 
 const resolvedSha = gitRevParseHead().trim();
 if (resolvedSha !== sha) {
