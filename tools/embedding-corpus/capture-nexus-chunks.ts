@@ -8,8 +8,9 @@
 // Usage (after bundling, see README-style comment in the benchmark docs):
 //   node capture.mjs <nexusRepo> <commitSha> <ignorePathsJsonFile> <outDir>
 //
-// Environment:
-//   CAPTURE_OUTPUT_ROOT  required. <outDir> must resolve inside this directory.
+// Environment (all required):
+//   CAPTURE_REPO_ROOT    <nexusRepo> must resolve inside this directory.
+//   CAPTURE_OUTPUT_ROOT  <outDir> must resolve inside this directory.
 // The ignore file must resolve inside the current working directory.
 
 import { execFileSync } from 'node:child_process';
@@ -61,11 +62,12 @@ if (!repoArg || !shaArg || !ignoreFileArg || !outDirArg) {
 if (!/^[0-9a-f]{40}$/.test(shaArg)) {
   throw new Error('commitSha must be a full 40-character lowercase hex SHA');
 }
+const repoRootEnv = process.env.CAPTURE_REPO_ROOT;
 const outputRootEnv = process.env.CAPTURE_OUTPUT_ROOT;
-if (!outputRootEnv) {
-  throw new Error('CAPTURE_OUTPUT_ROOT must be set to the directory that may receive captures');
+if (!repoRootEnv || !outputRootEnv) {
+  throw new Error('CAPTURE_REPO_ROOT and CAPTURE_OUTPUT_ROOT must be set');
 }
-const repo = realpathSync(resolve(repoArg));
+const repo = resolveInside(resolve(repoRootEnv), repoArg, 'nexusRepo');
 const sha = shaArg;
 const outputRoot = realpathSync(resolve(outputRootEnv));
 const outDir = resolve(outputRoot, outDirArg);
