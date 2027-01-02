@@ -64,9 +64,17 @@ if [ "$#" -ne 3 ]; then
   exit 2
 fi
 
-WORKTREE=$1
-RESULTS=$2
-SERVER_LOG=$3
+# All paths are made absolute against the invoking directory BEFORE any cd, so checks and
+# writes refer to the same files (relative arguments are never re-based).
+absolute() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
+WORKTREE=$(absolute "$1")
+RESULTS=$(absolute "$2")
+SERVER_LOG=$(absolute "$3")
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 SELF="$SELF_DIR/$(basename "$0")"
 MONITOR_LOG="${SERVER_LOG%.log}.host-monitor.tsv"
@@ -79,12 +87,19 @@ MONITOR_LOG="${SERVER_LOG%.log}.host-monitor.tsv"
 : "${BENCHMARK_RETRIEVAL_CONFIG:?set BENCHMARK_RETRIEVAL_CONFIG to the owner-approved local registry}"
 : "${NEXUS_RETRIEVAL_REPO:?set NEXUS_RETRIEVAL_REPO to the pinned Nexus checkout}"
 
-for path in "$RESULTS" "$SERVER_LOG" "$MONITOR_LOG"; do
-  if [ -e "$path" ]; then
-    echo "refusing to overwrite existing path: $path" >&2
+# Atomic create-if-absent (noclobber): the check and the creation are one operation, so an
+# existing log is refused at the moment it would be written. Only files this run created
+# are ever removed again.
+claim_new_file() {
+  if ! ( set -C; : >"$1" ) 2>/dev/null; then
+    echo "refusing to overwrite existing path: $1" >&2
     exit 4
   fi
-done
+}
+if [ -e "$RESULTS" ]; then
+  echo "refusing to overwrite existing path: $RESULTS" >&2
+  exit 4
+fi
 
 # The approved endpoint is 127.0.0.1:11434 (benchmark_tools.OllamaClient). Inside the
 # namespace that port is private, so it does not collide with the host's Ollama.
@@ -98,7 +113,17 @@ export TMPDIR=/dev/shm
 export RUN_RESULTS="$RESULTS"
 export RUN_SERVER_LOG="$SERVER_LOG"
 
-cd "$WORKTREE"
+if ! cd "$WORKTREE" 2>/dev/null; then
+  echo "worktree not found: $WORKTREE" >&2
+  exit 2
+fi
+
+claim_new_file "$SERVER_LOG"
+if ! ( set -C; : >"$MONITOR_LOG" ) 2>/dev/null; then
+  rm -f "$SERVER_LOG"
+  echo "refusing to overwrite existing path: $MONITOR_LOG" >&2
+  exit 4
+fi
 
 # Host-wide counters every 5 s. This loop is the only extra process started here.
 (

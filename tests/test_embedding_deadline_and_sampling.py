@@ -152,6 +152,47 @@ class AbsoluteDeadlineTests(unittest.TestCase):
         self.assertEqual(result["completed_cases"], 30)
 
 
+IDENTITY_MODEL = {**MODEL, "tag": "bge-m3", "digest": "sha256:" + "0" * 64}
+
+
+class ModelIdentityDeadlineTests(unittest.TestCase):
+    class _Client:
+        def __init__(self):
+            self.deadlines = []
+
+        def verify_identity(self, model, *, deadline=None):
+            self.deadlines.append(deadline)
+            return "sha256:" + "0" * 64, {"version": "0.40.26"}
+
+    def test_identity_request_never_outlives_the_remaining_suite_deadline(self):
+        client = self._Client()
+        clock = FakeClock(100.0)
+        retrieval_benchmark.verify_model_identity(
+            client, IDENTITY_MODEL, request_timeout_seconds=120,
+            absolute_deadline=105.0, clock=clock,
+        )
+        # Per-request budget would allow 220; the absolute suite deadline caps it at 105.
+        self.assertEqual(client.deadlines, [105.0])
+
+    def test_identity_request_uses_per_request_budget_when_it_is_the_tighter_bound(self):
+        client = self._Client()
+        clock = FakeClock(100.0)
+        retrieval_benchmark.verify_model_identity(
+            client, IDENTITY_MODEL, request_timeout_seconds=10,
+            absolute_deadline=5000.0, clock=clock,
+        )
+        self.assertEqual(client.deadlines, [110.0])
+
+    def test_no_identity_request_is_issued_after_the_deadline(self):
+        client = self._Client()
+        with self.assertRaises(TimeoutError):
+            retrieval_benchmark.verify_model_identity(
+                client, IDENTITY_MODEL, request_timeout_seconds=120,
+                absolute_deadline=50.0, clock=FakeClock(50.0),
+            )
+        self.assertEqual(client.deadlines, [])
+
+
 class OrderedConcurrentSamplingTests(unittest.TestCase):
     def test_concurrent_samples_of_monotonic_counters_never_stop_falsely(self):
         counter_lock = threading.Lock()

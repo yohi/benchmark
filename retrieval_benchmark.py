@@ -520,6 +520,28 @@ def _embedding_progress(model_id: str, done: int, total: int) -> None:
     print(f"[embedding] {model_id}: {done}/{total} chunks", file=sys.stderr, flush=True)
 
 
+def verify_model_identity(
+    client: Any,
+    model: dict[str, Any],
+    *,
+    request_timeout_seconds: float,
+    absolute_deadline: float,
+    clock: Any = time.monotonic,
+) -> tuple[str, dict[str, Any]]:
+    """Identity check bounded by the caller's remaining absolute deadline.
+
+    No Ollama request is issued once the deadline has been reached, and no request can
+    outlive it; the per-request budget is only a further upper bound.
+    """
+    now = clock()
+    if now >= absolute_deadline:
+        raise TimeoutError("embedding suite deadline reached before model identity check")
+    return client.verify_identity(
+        {"tag": model["tag"], "digest": model["digest"]},
+        deadline=min(absolute_deadline, now + request_timeout_seconds),
+    )
+
+
 def run_embedding_model(
     model: dict[str, Any],
     cases: list[dict[str, Any]],
@@ -1780,10 +1802,12 @@ def _run_embedding(config: dict[str, Any], guards: list[EmbeddingResourceGuard])
                 "http://127.0.0.1:11434",
                 conditions["request_timeout_seconds"],
             )
-            digest, runtime = client.verify_identity({
-                "tag": model["tag"],
-                "digest": model["digest"],
-            }, deadline=time.monotonic() + conditions["request_timeout_seconds"])
+            digest, runtime = verify_model_identity(
+                client,
+                model,
+                request_timeout_seconds=conditions["request_timeout_seconds"],
+                absolute_deadline=suite_deadline,
+            )
             embedding_start = time.monotonic()
             model_deadline = min(
                 embedding_start + conditions["model_timeout_seconds"], suite_deadline,

@@ -36,10 +36,12 @@ import { JavaLanguagePlugin } from '__NEXUS__/src/plugins/languages/java.ts';
 import { RustLanguagePlugin } from '__NEXUS__/src/plugins/languages/rust.ts';
 import { normalizeIgnorePaths } from '__NEXUS__/src/utils/path-normalization.ts';
 import {
+  assertCheckoutMatchesPinned,
   assertPinnedSha,
   byCodeUnit,
-  createNewDirectory,
+  createNewOutputDirectory,
   openPinnedGit,
+  validateNewOutputTarget,
   resolveInside,
   writeNewFile,
 } from './capture-guards.ts';
@@ -60,8 +62,9 @@ if (!repoRootEnv || !outputRootEnv) {
 }
 const repo = resolveInside(repoRootEnv, repoArg, 'nexusRepo');
 const sha = shaArg;
-const outDir = resolveInside(outputRootEnv, outDirArg, 'outDir');
 const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
+// Validate the output target now (no writes) so a bad outDir fails before the capture runs.
+validateNewOutputTarget(outputRootEnv, outDirArg);
 
 const git = openPinnedGit(repo);
 const commit = git.headSha();
@@ -73,6 +76,11 @@ if (!git.isClean()) {
 }
 // From here on every read is bound to this commit object, not to the moving HEAD.
 const pinned = commit;
+const assertStillPinned = (): void => {
+  if (git.headSha() !== pinned || !git.isClean()) {
+    throw new Error('nexus checkout changed during capture; refusing to write');
+  }
+};
 
 const ignorePaths = JSON.parse(readFileSync(ignoreFile, 'utf8')) as string[];
 const isIgnored = picomatch(normalizeIgnorePaths(ignorePaths), { windows: true });
@@ -129,6 +137,8 @@ let legacyTotal = 0;
 let structuredTotal = 0;
 
 for (const rel of tracked) {
+  // The pipeline's size gate reads the on-disk file; it must match the pinned blob.
+  assertCheckoutMatchesPinned(repo, git, pinned, rel);
   const absPath = join(repo, rel);
   const loadContent = (p: string): Promise<string> => {
     if (p !== absPath) return Promise.reject(new Error(`unexpected content request: ${p}`));
@@ -156,8 +166,10 @@ for (const rel of tracked) {
   }
 }
 
-// The output directory must be new: existing captures are never overwritten.
-createNewDirectory(outDir);
+// The checkout must still be the pinned, clean commit before anything is written.
+assertStillPinned();
+// The output directory must be new and verified under the approved root (no symlink escape).
+const outDir = createNewOutputDirectory(outputRootEnv, outDirArg);
 const chunkLines = records.map((r) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
 writeNewFile(join(outDir, 'chunks.jsonl'), chunkLines.join('\n') + '\n');
 writeNewFile(join(outDir, 'files.jsonl'), files.map((f) => JSON.stringify(f)).join('\n') + '\n');

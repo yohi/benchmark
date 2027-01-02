@@ -127,6 +127,39 @@ class RunFullComparisonTests(unittest.TestCase):
         self.assertFalse(monitor.exists())
         self.assertIsNone(_read_pid(self.pids / "ollama.pid"))
 
+    def test_relative_arguments_are_resolved_before_cd_and_protected_in_place(self):
+        # Invoked from self.tmp with relative paths; the worktree is a different directory.
+        (self.tmp / "rel-server.log").write_text("previous run log\n")
+        proc = subprocess.run(
+            ["sh", str(SCRIPT), str(self.worktree), "rel-results", "rel-server.log"],
+            env=self._env(), cwd=self.tmp, capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertEqual((self.tmp / "rel-server.log").read_text(), "previous run log\n")
+        self.assertFalse((self.tmp / "rel-server.host-monitor.tsv").exists())
+        self.assertFalse((self.worktree / "rel-server.log").exists())
+        self.assertIsNone(_read_pid(self.pids / "ollama.pid"))
+
+    def test_relative_run_writes_logs_next_to_the_invocation_directory(self):
+        proc = subprocess.run(
+            ["sh", str(SCRIPT), str(self.worktree), "rel-results", "rel-guard.log"],
+            env=self._env(), cwd=self.tmp, capture_output=True, text=True, timeout=180, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.tmp / "rel-guard.log").exists())
+        self.assertTrue((self.tmp / "rel-guard.host-monitor.tsv").exists())
+        self.assertFalse((self.worktree / "rel-guard.log").exists())
+
+    def test_missing_worktree_is_refused_without_creating_logs(self):
+        results, server_log, monitor = self._paths("nowt")
+        proc = subprocess.run(
+            ["sh", str(SCRIPT), str(self.tmp / "no-such-worktree"), str(results), str(server_log)],
+            env=self._env(), capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertFalse(server_log.exists())
+        self.assertFalse(monitor.exists())
+
     def test_normal_run_reaps_its_children(self):
         results, server_log, monitor = self._paths("normal")
         proc = subprocess.run(
