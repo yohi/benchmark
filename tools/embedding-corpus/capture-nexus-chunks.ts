@@ -7,11 +7,15 @@
 //
 // Usage (after bundling, see README-style comment in the benchmark docs):
 //   node capture.mjs <nexusRepo> <commitSha> <ignorePathsJsonFile> <outDir>
+//
+// Environment:
+//   CAPTURE_OUTPUT_ROOT  required. <outDir> must resolve inside this directory.
+// The ignore file must resolve inside the current working directory.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import picomatch from 'picomatch';
 
 import { IndexPipeline } from '__NEXUS__/src/indexer/pipeline.ts';
@@ -30,30 +34,63 @@ import { normalizeIgnorePaths } from '__NEXUS__/src/utils/path-normalization.ts'
 const MAX_FILE_BYTES = 1_048_576; // Nexus config default (indexing.maxFileBytes)
 const MAX_CHUNK_CHARS = 1000; // fixed by the benchmark contract
 
+// Fixed absolute git binary: never resolved through the PATH environment variable.
+const GIT_BINARY = '/usr/bin/git';
+
+/** True when `candidate` is strictly inside `root` (both already resolved). */
+function isInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Resolve `arg` against `base` and require the real path to stay inside `base`. */
+function resolveInside(base: string, arg: string, label: string): string {
+  const candidate = resolve(base, arg);
+  const real = existsSync(candidate) ? realpathSync(candidate) : candidate;
+  if (!isInside(realpathSync(base), real)) {
+    throw new Error(`${label} must resolve inside ${base}`);
+  }
+  return real;
+}
+
 const [, , repoArg, shaArg, ignoreFileArg, outDirArg] = process.argv;
 if (!repoArg || !shaArg || !ignoreFileArg || !outDirArg) {
   console.error('usage: capture-nexus-chunks <nexusRepo> <commitSha> <ignorePathsJsonFile> <outDir>');
   process.exit(2);
 }
-const repo = resolve(repoArg);
+if (!/^[0-9a-f]{40}$/.test(shaArg)) {
+  throw new Error('commitSha must be a full 40-character lowercase hex SHA');
+}
+const outputRootEnv = process.env.CAPTURE_OUTPUT_ROOT;
+if (!outputRootEnv) {
+  throw new Error('CAPTURE_OUTPUT_ROOT must be set to the directory that may receive captures');
+}
+const repo = realpathSync(resolve(repoArg));
 const sha = shaArg;
-const outDir = resolve(outDirArg);
+const outputRoot = realpathSync(resolve(outputRootEnv));
+const outDir = resolve(outputRoot, outDirArg);
+if (!isInside(outputRoot, outDir)) {
+  throw new Error(`outDir must resolve inside ${outputRoot}`);
+}
+const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
 
 const git = (args: string[]): string =>
-  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 1 << 30 });
+  execFileSync(GIT_BINARY, ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 1 << 30 });
 
 const resolvedSha = git(['rev-parse', 'HEAD']).trim();
-if (!/^[0-9a-f]{40}$/.test(sha) || resolvedSha !== sha) {
+if (resolvedSha !== sha) {
   throw new Error(`checkout HEAD ${resolvedSha} does not match pinned ${sha}`);
 }
 if (git(['status', '--porcelain']).trim() !== '') {
   throw new Error('nexus checkout is not clean; refusing to capture');
 }
 
-const ignorePaths = JSON.parse(readFileSync(resolve(ignoreFileArg), 'utf8')) as string[];
+const ignorePaths = JSON.parse(readFileSync(ignoreFile, 'utf8')) as string[];
 const isIgnored = picomatch(normalizeIgnorePaths(ignorePaths), { windows: true });
 
-const trackedAll = git(['ls-tree', '-r', '--name-only', '-z', sha]).split('\0').filter(Boolean).sort();
+// Code-unit order (same ordering as the default sort) keeps the capture deterministic.
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const trackedAll = git(['ls-tree', '-r', '--name-only', '-z', sha]).split('\0').filter(Boolean).sort(byCodeUnit);
 const tracked = trackedAll.filter((p) => !isIgnored(p));
 const excludedByIgnore = trackedAll.filter((p) => isIgnored(p));
 
@@ -106,9 +143,9 @@ let structuredTotal = 0;
 
 for (const rel of tracked) {
   const absPath = join(repo, rel);
-  const loadContent = async (p: string): Promise<string> => {
-    if (p !== absPath) throw new Error(`unexpected content request: ${p}`);
-    return git(['show', `${sha}:${rel}`]);
+  const loadContent = (p: string): Promise<string> => {
+    if (p !== absPath) return Promise.reject(new Error(`unexpected content request: ${p}`));
+    return Promise.resolve(git(['show', `${sha}:${rel}`]));
   };
   const event = { type: 'added', filePath: absPath, detectedAt: new Date(0).toISOString() };
   const work = await readAndChunk(event, loadContent);
