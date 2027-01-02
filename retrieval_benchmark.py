@@ -534,7 +534,10 @@ def run_embedding_model(
     resource_check: Any = None,
     batch_size: int = 1,
     progress: Any = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    """Run one model. ``deadline`` is an absolute ``clock()`` value shared by the caller;
+    when omitted it is derived once from ``model_timeout_seconds`` at entry."""
     if len(cases) != 30:
         raise ValueError("embedding requires the fixed 30-case workload")
     chunks = corpus.get("chunks")
@@ -544,7 +547,8 @@ def run_embedding_model(
         raise ValueError("embedding deadlines must be positive")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("embedding batch size must be a positive integer")
-    deadline = clock() + model_timeout_seconds
+    if deadline is None:
+        deadline = clock() + model_timeout_seconds
     docs = []
     doc_vectors = []
     index_started = clock()
@@ -567,6 +571,9 @@ def run_embedding_model(
                 raise TimeoutError("embedding model deadline exceeded while creating exact index")
             request_deadline = min(deadline, clock() + request_timeout_seconds)
             vectors = embed_texts(texts, request_deadline)
+            if clock() > deadline:
+                # A response that arrives after the absolute deadline is never adopted.
+                raise TimeoutError("embedding model deadline exceeded while creating exact index")
             checked = validate_vectors(
                 vectors,
                 len(texts),
@@ -1329,6 +1336,9 @@ class EmbeddingResourceGuard:
         self._max_growth = maximum_swap_growth_bytes
         self._max_swap_out = maximum_cumulative_swap_out_bytes
         self._lock = threading.Lock()
+        # Serializes read -> compare -> update so that counters are judged in observation
+        # order; the sampler thread and batch/query boundaries may call sample() concurrently.
+        self._sample_lock = threading.Lock()
         self._stop_reason: str | None = None
         self._closed = threading.Event()
         baseline = self._read()
@@ -1385,14 +1395,19 @@ class EmbeddingResourceGuard:
             }
 
     def sample(self) -> None:
-        with self._lock:
-            reason = self._stop_reason
-        if reason is not None:
-            raise ResourceGuardStop(reason)
-        try:
-            current = self._read()
-        except ResourceGuardStop as exc:
-            self._fail(str(exc))
+        with self._sample_lock:
+            with self._lock:
+                reason = self._stop_reason
+            if reason is not None:
+                raise ResourceGuardStop(reason)
+            try:
+                current = self._read()
+            except ResourceGuardStop as exc:
+                self._fail(str(exc))
+            self._judge(current)
+
+    def _judge(self, current: dict[str, int]) -> None:
+        """Compare one observation with the fixed baselines. Caller holds _sample_lock."""
         growth = current["swap_used_bytes"] - self._initial_swap_used
         cumulative_out = current["swap_out_bytes"] - self._initial_swap_out
         with self._lock:
@@ -1790,6 +1805,7 @@ def _run_embedding(config: dict[str, Any], guards: list[EmbeddingResourceGuard])
                 resource_check=resource_check,
                 batch_size=conditions["batch_size"],
                 progress=_embedding_progress,
+                deadline=model_deadline,
             )
             if result["execution_status"] == "SUCCESS":
                 result["model_identity"] = {

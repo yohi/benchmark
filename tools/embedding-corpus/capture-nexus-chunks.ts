@@ -10,13 +10,17 @@
 //
 // Environment (all required):
 //   CAPTURE_REPO_ROOT    <nexusRepo> must resolve inside this directory.
-//   CAPTURE_OUTPUT_ROOT  <outDir> must resolve inside this directory.
+//   CAPTURE_OUTPUT_ROOT  <outDir> must be a NEW directory inside this directory.
+//
+// Checkout requirements: the Nexus checkout must be clean and its HEAD must equal
+// <commitSha> when the capture starts. Every file list and content is then read from that
+// commit object, so later HEAD movement does not mix revisions. The recorded
+// source_revision is the verified commit, and the capture never writes into the checkout.
 // The ignore file must resolve inside the current working directory.
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import picomatch from 'picomatch';
 
 import { IndexPipeline } from '__NEXUS__/src/indexer/pipeline.ts';
@@ -31,82 +35,49 @@ import { CSharpLanguagePlugin } from '__NEXUS__/src/plugins/languages/csharp.ts'
 import { JavaLanguagePlugin } from '__NEXUS__/src/plugins/languages/java.ts';
 import { RustLanguagePlugin } from '__NEXUS__/src/plugins/languages/rust.ts';
 import { normalizeIgnorePaths } from '__NEXUS__/src/utils/path-normalization.ts';
+import {
+  assertPinnedSha,
+  byCodeUnit,
+  createNewDirectory,
+  openPinnedGit,
+  resolveInside,
+  writeNewFile,
+} from './capture-guards.ts';
 
 const MAX_FILE_BYTES = 1_048_576; // Nexus config default (indexing.maxFileBytes)
 const MAX_CHUNK_CHARS = 1000; // fixed by the benchmark contract
-
-// Fixed absolute git binary: never resolved through the PATH environment variable.
-const GIT_BINARY = '/usr/bin/git';
-
-/** True when `candidate` is strictly inside `root` (both already resolved). */
-function isInside(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate);
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
-/** Resolve `arg` against `base` and require the real path to stay inside `base`. */
-function resolveInside(base: string, arg: string, label: string): string {
-  const candidate = resolve(base, arg);
-  const real = existsSync(candidate) ? realpathSync(candidate) : candidate;
-  if (!isInside(realpathSync(base), real)) {
-    throw new Error(`${label} must resolve inside ${base}`);
-  }
-  return real;
-}
 
 const [, , repoArg, shaArg, ignoreFileArg, outDirArg] = process.argv;
 if (!repoArg || !shaArg || !ignoreFileArg || !outDirArg) {
   console.error('usage: capture-nexus-chunks <nexusRepo> <commitSha> <ignorePathsJsonFile> <outDir>');
   process.exit(2);
 }
-if (!/^[0-9a-f]{40}$/.test(shaArg)) {
-  throw new Error('commitSha must be a full 40-character lowercase hex SHA');
-}
+assertPinnedSha(shaArg);
 const repoRootEnv = process.env.CAPTURE_REPO_ROOT;
 const outputRootEnv = process.env.CAPTURE_OUTPUT_ROOT;
 if (!repoRootEnv || !outputRootEnv) {
   throw new Error('CAPTURE_REPO_ROOT and CAPTURE_OUTPUT_ROOT must be set');
 }
-const repo = resolveInside(resolve(repoRootEnv), repoArg, 'nexusRepo');
+const repo = resolveInside(repoRootEnv, repoArg, 'nexusRepo');
 const sha = shaArg;
-const outputRoot = realpathSync(resolve(outputRootEnv));
-const outDir = resolve(outputRoot, outDirArg);
-if (!isInside(outputRoot, outDir)) {
-  throw new Error(`outDir must resolve inside ${outputRoot}`);
-}
+const outDir = resolveInside(outputRootEnv, outDirArg, 'outDir');
 const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
 
-// CLI values never enter git's argument list: the repository is selected with `cwd`, and
-// the pinned commit is verified as HEAD before any listing, so git runs with literal
-// arguments (and repository-derived paths only for `git show`).
-const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: 1 << 30, cwd: repo } as const;
-const gitRevParseHead = (): string =>
-  execFileSync(GIT_BINARY, ['rev-parse', 'HEAD'], GIT_OPTIONS);
-const gitStatusPorcelain = (): string =>
-  execFileSync(GIT_BINARY, ['status', '--porcelain'], GIT_OPTIONS);
-const gitLsTreeNames = (): string =>
-  execFileSync(GIT_BINARY, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'], GIT_OPTIONS);
-const gitShowFile = (rel: string): string =>
-  execFileSync(GIT_BINARY, ['show', `HEAD:${rel}`], GIT_OPTIONS);
-
-const resolvedSha = gitRevParseHead().trim();
-if (resolvedSha !== sha) {
-  throw new Error(`checkout HEAD ${resolvedSha} does not match pinned ${sha}`);
+const git = openPinnedGit(repo);
+const commit = git.headSha();
+if (commit !== sha) {
+  throw new Error(`checkout HEAD ${commit} does not match pinned ${sha}`);
 }
-if (gitStatusPorcelain().trim() !== '') {
+if (!git.isClean()) {
   throw new Error('nexus checkout is not clean; refusing to capture');
 }
+// From here on every read is bound to this commit object, not to the moving HEAD.
+const pinned = commit;
 
 const ignorePaths = JSON.parse(readFileSync(ignoreFile, 'utf8')) as string[];
 const isIgnored = picomatch(normalizeIgnorePaths(ignorePaths), { windows: true });
 
-// Code-unit order (same ordering as the default sort) keeps the capture deterministic.
-const byCodeUnit = (a: string, b: string): number => {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-};
-const trackedAll = gitLsTreeNames().split('\0').filter(Boolean).sort(byCodeUnit);
+const trackedAll = git.listTree(pinned).sort(byCodeUnit);
 const tracked = trackedAll.filter((p) => !isIgnored(p));
 const excludedByIgnore = trackedAll.filter((p) => isIgnored(p));
 
@@ -161,7 +132,7 @@ for (const rel of tracked) {
   const absPath = join(repo, rel);
   const loadContent = (p: string): Promise<string> => {
     if (p !== absPath) return Promise.reject(new Error(`unexpected content request: ${p}`));
-    return Promise.resolve(gitShowFile(rel));
+    return Promise.resolve(git.showFile(pinned, rel));
   };
   const event = { type: 'added', filePath: absPath, detectedAt: new Date(0).toISOString() };
   const work = await readAndChunk(event, loadContent);
@@ -185,13 +156,14 @@ for (const rel of tracked) {
   }
 }
 
-mkdirSync(outDir, { recursive: true });
+// The output directory must be new: existing captures are never overwritten.
+createNewDirectory(outDir);
 const chunkLines = records.map((r) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
-writeFileSync(join(outDir, 'chunks.jsonl'), chunkLines.join('\n') + '\n');
-writeFileSync(join(outDir, 'files.jsonl'), files.map((f) => JSON.stringify(f)).join('\n') + '\n');
+writeNewFile(join(outDir, 'chunks.jsonl'), chunkLines.join('\n') + '\n');
+writeNewFile(join(outDir, 'files.jsonl'), files.map((f) => JSON.stringify(f)).join('\n') + '\n');
 
 const summary = {
-  source_revision: sha,
+  source_revision: pinned,
   tracked_files: trackedAll.length,
   targeted_files: tracked.length,
   excluded_by_ignore_rules: excludedByIgnore,
@@ -205,5 +177,5 @@ const summary = {
   max_chunk_chars: MAX_CHUNK_CHARS,
   max_file_bytes: MAX_FILE_BYTES,
 };
-writeFileSync(join(outDir, 'capture-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+writeNewFile(join(outDir, 'capture-summary.json'), JSON.stringify(summary, null, 2) + '\n');
 console.log(JSON.stringify({ ...summary, files_skipped: summary.files_skipped.length }, null, 2));
