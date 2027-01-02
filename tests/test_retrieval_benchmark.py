@@ -30,15 +30,25 @@ def run_git(root, *args):
 
 
 def assert_committed_registry_unapproved(root):
-    """Reject owner approvals in the registry blobs at HEAD and in the index."""
+    """Reject owner approvals in the registry blobs at HEAD and in the index.
+
+    Reads the raw JSON so the check stays meaningful across schema versions: a
+    committed blob from an older schema must still not carry approvals.
+    """
     for label, spec in (("HEAD", f"HEAD:{REGISTRY_NAME}"), ("index", f":{REGISTRY_NAME}")):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary, REGISTRY_NAME)
-            path.write_bytes(run_git(root, "cat-file", "blob", spec))
-            # load_registry already rejects identity pins on unapproved entries.
-            config = retrieval_benchmark.load_registry(path)
-        models = [model["id"] for model in config["models"] if model["approved"]]
-        corpus = config["corpus"]["owner_approved_complete"]
+        blob = run_git(root, "cat-file", "blob", spec)
+        raw = json.loads(blob.decode("utf-8"))
+        if (raw.get("policy") or {}).get("id") == retrieval_benchmark.EXPECTED_POLICY["id"]:
+            # Current-schema blobs also get the full registry contract check.
+            with tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary, REGISTRY_NAME)
+                path.write_bytes(blob)
+                retrieval_benchmark.load_registry(path)
+        models = [
+            model.get("id") for model in raw.get("models", [])
+            if isinstance(model, dict) and model.get("approved") is not False
+        ]
+        corpus = (raw.get("corpus") or {}).get("owner_approved_complete") is not False
         if models or corpus:
             raise AssertionError(
                 f"{label} {REGISTRY_NAME} carries owner approval: models={models}, corpus={corpus}"
@@ -1661,6 +1671,8 @@ class CommittedRegistryTests(unittest.TestCase):
         config["corpus"] = {
             "manifest_path": "manifest.json",
             "manifest_sha256": "b" * 64,
+            "chunks_path": "chunks.jsonl",
+            "chunks_sha256": "c" * 64,
             "owner_approved_complete": True,
         }
         self.commit(config)
