@@ -12,6 +12,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import benchmark_tools
+import corpus_manifest
 
 
 class ResourceGuardStop(PermissionError):
@@ -65,8 +67,14 @@ EXPECTED_MODEL_FIELDS = {
         "bge-m3", "ollama", "CPU", "UNKNOWN", "", "", True, None,
     ),
 }
+EMBEDDING_GUARD_MIN_MEM_AVAILABLE_BYTES = 8 * 1024**3
+EMBEDDING_GUARD_MAX_SWAP_GROWTH_BYTES = 256 * 1024**2
+EMBEDDING_GUARD_MAX_CUMULATIVE_SWAP_OUT_BYTES = 256 * 1024**2
+EMBEDDING_GUARD_SAMPLE_INTERVAL_SECONDS = 1.0
+
+
 EXPECTED_POLICY = {
-    "id": "issue-31-retrieval-v1",
+    "id": "issue-31-retrieval-v3",
     "reranking": {
         "case_count": 30, "candidate_limit": 20, "warmup_count": 1,
         "batch_size": 1, "max_length": 256, "case_timeout_seconds": 120,
@@ -74,9 +82,21 @@ EXPECTED_POLICY = {
     },
     "embedding": {
         "case_count": 30, "request_timeout_seconds": 120,
-        "model_timeout_seconds": 3600, "minimum_hit_at_20": "maintain-bge-m3",
+        "model_timeout_seconds": 10800, "total_deadline_seconds": 21600,
+        "batch_size": 8, "minimum_hit_at_20": "maintain-bge-m3",
+        "resource_guard": {
+            "scope": "embedding",
+            "minimum_mem_available_bytes": EMBEDDING_GUARD_MIN_MEM_AVAILABLE_BYTES,
+            "maximum_swap_growth_bytes": EMBEDDING_GUARD_MAX_SWAP_GROWTH_BYTES,
+            "maximum_cumulative_swap_out_bytes": EMBEDDING_GUARD_MAX_CUMULATIVE_SWAP_OUT_BYTES,
+            "swap_counter_scope": "host",
+            "baseline_reset_during_run": False,
+            "monitoring_failure_policy": "fail_closed",
+            "sample_interval_seconds": EMBEDDING_GUARD_SAMPLE_INTERVAL_SECONDS,
+        },
     },
 }
+CORPUS_ROOT_ENV = "BENCHMARK_CORPUS_ROOT"
 
 
 def _sha256(path: Path) -> str:
@@ -496,6 +516,32 @@ def run_reranker_model(
     }
 
 
+def _embedding_progress(model_id: str, done: int, total: int) -> None:
+    print(f"[embedding] {model_id}: {done}/{total} chunks", file=sys.stderr, flush=True)
+
+
+def verify_model_identity(
+    client: Any,
+    model: dict[str, Any],
+    *,
+    request_timeout_seconds: float,
+    absolute_deadline: float,
+    clock: Any = time.monotonic,
+) -> tuple[str, dict[str, Any]]:
+    """Identity check bounded by the caller's remaining absolute deadline.
+
+    No Ollama request is issued once the deadline has been reached, and no request can
+    outlive it; the per-request budget is only a further upper bound.
+    """
+    now = clock()
+    if now >= absolute_deadline:
+        raise TimeoutError("embedding suite deadline reached before model identity check")
+    return client.verify_identity(
+        {"tag": model["tag"], "digest": model["digest"]},
+        deadline=min(absolute_deadline, now + request_timeout_seconds),
+    )
+
+
 def run_embedding_model(
     model: dict[str, Any],
     cases: list[dict[str, Any]],
@@ -508,7 +554,12 @@ def run_embedding_model(
     measurement_source: str = "runtime",
     clock: Any = time.monotonic,
     resource_check: Any = None,
+    batch_size: int = 1,
+    progress: Any = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    """Run one model. ``deadline`` is an absolute ``clock()`` value shared by the caller;
+    when omitted it is derived once from ``model_timeout_seconds`` at entry."""
     if len(cases) != 30:
         raise ValueError("embedding requires the fixed 30-case workload")
     chunks = corpus.get("chunks")
@@ -516,40 +567,52 @@ def run_embedding_model(
         raise ValueError("complete corpus has no chunks")
     if request_timeout_seconds <= 0 or model_timeout_seconds <= 0:
         raise ValueError("embedding deadlines must be positive")
-    deadline = clock() + model_timeout_seconds
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("embedding batch size must be a positive integer")
+    if deadline is None:
+        deadline = clock() + model_timeout_seconds
     docs = []
     doc_vectors = []
     index_started = clock()
     expected_dimensions = model.get("expected_dimensions")
     normalize = model.get("normalize_embeddings") is True
+    prefix = model.get("document_prefix") or ""
     try:
-        for chunk in chunks:
+        for start in range(0, len(chunks), batch_size):
             if resource_check:
                 resource_check()
-            prefix = model.get("document_prefix") or ""
-            try:
-                formatted = prefix.format(path=chunk["path"])
-            except (KeyError, ValueError) as exc:
-                raise ValueError("invalid embedding document prefix") from exc
-            text = formatted + chunk["content"]
+            batch = chunks[start:start + batch_size]
+            texts = []
+            for chunk in batch:
+                try:
+                    formatted = prefix.format(path=chunk["path"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError("invalid embedding document prefix") from exc
+                texts.append(formatted + chunk["content"])
             if clock() >= deadline:
                 raise TimeoutError("embedding model deadline exceeded while creating exact index")
             request_deadline = min(deadline, clock() + request_timeout_seconds)
-            vectors = embed_texts([text], request_deadline)
+            vectors = embed_texts(texts, request_deadline)
+            if clock() > deadline:
+                # A response that arrives after the absolute deadline is never adopted.
+                raise TimeoutError("embedding model deadline exceeded while creating exact index")
             checked = validate_vectors(
                 vectors,
-                1,
+                len(texts),
                 expected_dimensions=expected_dimensions,
                 normalize=normalize,
             )
             expected_dimensions = len(checked[0])
-            doc_vectors.append(checked[0])
-            docs.append({
-                "id": chunk["id"],
-                "file": chunk["path"],
-                "content": chunk["content"],
-                "vector": checked[0],
-            })
+            for chunk, vector in zip(batch, checked, strict=True):
+                doc_vectors.append(vector)
+                docs.append({
+                    "id": chunk["id"],
+                    "file": chunk["path"],
+                    "content": chunk["content"],
+                    "vector": vector,
+                })
+            if progress and (len(docs) % 1000 < batch_size or len(docs) == len(chunks)):
+                progress(model["id"], len(docs), len(chunks))
             if resource_check:
                 resource_check()
     except ResourceGuardStop as exc:
@@ -807,25 +870,33 @@ def load_registry(path: Path = CONFIG) -> dict[str, Any]:
         ):
             raise ValueError("unapproved retrieval model must not pin or register local identity")
     corpus = config["corpus"]
-    if not isinstance(corpus, dict) or corpus.keys() != {
-        "manifest_path", "manifest_sha256", "owner_approved_complete"
-    } or type(corpus["owner_approved_complete"]) is not bool:
+    corpus_keys = {
+        "manifest_path", "manifest_sha256", "chunks_path", "chunks_sha256",
+        "owner_approved_complete",
+    }
+    if not isinstance(corpus, dict) or corpus.keys() != corpus_keys \
+            or type(corpus["owner_approved_complete"]) is not bool:
         raise ValueError("corpus manifest registry fields are invalid")
+    pinned = [corpus["manifest_path"], corpus["manifest_sha256"],
+              corpus["chunks_path"], corpus["chunks_sha256"]]
     if corpus["owner_approved_complete"]:
         if (
             not isinstance(corpus["manifest_path"], str)
-            or Path(corpus["manifest_path"]).is_absolute()
-            or ".." in Path(corpus["manifest_path"]).parts
+            or not isinstance(corpus["chunks_path"], str)
+            or Path(corpus["chunks_path"]).is_absolute()
+            or ".." in Path(corpus["chunks_path"]).parts
             or not isinstance(corpus["manifest_sha256"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", corpus["manifest_sha256"])
+            or not isinstance(corpus["chunks_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", corpus["chunks_sha256"])
         ):
-            raise ValueError("approved complete corpus requires a pinned local manifest")
-    elif corpus["manifest_path"] is not None or corpus["manifest_sha256"] is not None:
+            raise ValueError("approved complete corpus requires a pinned local manifest and capture")
+    elif any(value is not None for value in pinned):
         raise ValueError("unapproved corpus cannot pin a manifest")
     policy = config["policy"]
     if not isinstance(policy, dict) or set(policy) != {"id", "reranking", "embedding"}:
         raise ValueError("invalid retrieval policy")
-    if policy["id"] != "issue-31-retrieval-v1":
+    if policy["id"] != "issue-31-retrieval-v3":
         raise ValueError("unapproved retrieval policy")
     if policy != EXPECTED_POLICY:
         raise ValueError("retrieval policy differs from the fixed Issue #31 policy")
@@ -1096,6 +1167,25 @@ def ollama_embed_texts(
     return validate_vectors(vectors, len(texts), expected_dimensions=model["expected_dimensions"])
 
 
+REGISTRY_ENV = "BENCHMARK_RETRIEVAL_CONFIG"
+
+
+def _registry_path() -> Path:
+    """Public candidate by default; owner-approved local config is selected via env only."""
+    override = os.environ.get(REGISTRY_ENV)
+    if override:
+        return Path(override).expanduser().resolve(strict=True)
+    return CONFIG
+
+
+def _corpus_root() -> Path:
+    """Local-only root for corpus bodies and manifests (never inside Git)."""
+    override = os.environ.get(CORPUS_ROOT_ENV)
+    if override:
+        return Path(override).expanduser().resolve(strict=True)
+    return (Path.home() / ".local" / "share" / "benchmark" / "corpus").resolve(strict=True)
+
+
 def _asset_root() -> Path:
     override = os.environ.get("BENCHMARK_RETRIEVAL_ASSET_ROOT")
     if override:
@@ -1198,6 +1288,182 @@ def _resource_guard(minimum_mem_bytes: int = 8 * 1024**3) -> Any:
         previous_swap = current_swap
 
     return check
+
+
+def _read_counter_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ResourceGuardStop(f"monitoring unavailable: {path.name}") from exc
+
+
+def _read_embedding_host_counters(
+    meminfo_path: Path = Path("/proc/meminfo"),
+    vmstat_path: Path = Path("/proc/vmstat"),
+    page_size: int | None = None,
+) -> dict[str, int]:
+    """Host-wide counters. Missing, malformed, or negative values fail closed."""
+    fields: dict[str, int] = {}
+    for line in _read_counter_file(meminfo_path).splitlines():
+        name, _, rest = line.partition(":")
+        if name in {"MemAvailable", "SwapTotal", "SwapFree"}:
+            parts = rest.split()
+            if len(parts) != 2 or parts[1] != "kB" or not parts[0].isdigit():
+                raise ResourceGuardStop(f"monitoring value invalid: {name}")
+            fields[name] = int(parts[0]) * 1024
+    for name in ("MemAvailable", "SwapTotal", "SwapFree"):
+        if name not in fields:
+            raise ResourceGuardStop(f"monitoring value missing: {name}")
+    if fields["SwapFree"] > fields["SwapTotal"]:
+        raise ResourceGuardStop("monitoring value invalid: SwapFree exceeds SwapTotal")
+    pswpout_pages = None
+    for line in _read_counter_file(vmstat_path).splitlines():
+        name, _, rest = line.partition(" ")
+        if name == "pswpout":
+            if not rest.strip().isdigit():
+                raise ResourceGuardStop("monitoring value invalid: pswpout")
+            pswpout_pages = int(rest.strip())
+    if pswpout_pages is None:
+        raise ResourceGuardStop("monitoring value missing: pswpout")
+    size = page_size if page_size is not None else os.sysconf("SC_PAGE_SIZE")
+    if not isinstance(size, int) or size <= 0:
+        raise ResourceGuardStop("monitoring value invalid: page size")
+    return {
+        "mem_available_bytes": fields["MemAvailable"],
+        "swap_used_bytes": fields["SwapTotal"] - fields["SwapFree"],
+        "swap_out_bytes": pswpout_pages * size,
+    }
+
+
+class EmbeddingResourceGuard:
+    """Embedding-only guard: baselines are fixed at start and never reset mid-run.
+
+    Counters are host-wide, not this process's alone. A background sampler keeps
+    watching during long blocking requests; ``sample()`` is also called at every
+    batch and query boundary, and raises ResourceGuardStop once a condition holds.
+    """
+
+    def __init__(
+        self,
+        reader: Any = _read_embedding_host_counters,
+        *,
+        minimum_mem_available_bytes: int = EMBEDDING_GUARD_MIN_MEM_AVAILABLE_BYTES,
+        maximum_swap_growth_bytes: int = EMBEDDING_GUARD_MAX_SWAP_GROWTH_BYTES,
+        maximum_cumulative_swap_out_bytes: int = EMBEDDING_GUARD_MAX_CUMULATIVE_SWAP_OUT_BYTES,
+        sample_interval_seconds: float = EMBEDDING_GUARD_SAMPLE_INTERVAL_SECONDS,
+        start_sampler: bool = True,
+    ) -> None:
+        self._reader = reader
+        self._minimum = minimum_mem_available_bytes
+        self._max_growth = maximum_swap_growth_bytes
+        self._max_swap_out = maximum_cumulative_swap_out_bytes
+        self._lock = threading.Lock()
+        # Serializes read -> compare -> update so that counters are judged in observation
+        # order; the sampler thread and batch/query boundaries may call sample() concurrently.
+        self._sample_lock = threading.Lock()
+        self._stop_reason: str | None = None
+        self._closed = threading.Event()
+        baseline = self._read()
+        if baseline["mem_available_bytes"] < self._minimum:
+            raise ResourceGuardStop("resource preflight requires at least 8 GiB MemAvailable")
+        self._initial_swap_used = baseline["swap_used_bytes"]
+        self._initial_swap_out = baseline["swap_out_bytes"]
+        self._last_swap_out = baseline["swap_out_bytes"]
+        self._observed = {
+            "samples": 1,
+            "min_mem_available_bytes": baseline["mem_available_bytes"],
+            "max_swap_growth_bytes": 0,
+            "max_cumulative_swap_out_bytes": 0,
+        }
+        self._thread = None
+        if start_sampler:
+            self._thread = threading.Thread(
+                target=self._run_sampler,
+                args=(sample_interval_seconds,),
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _read(self) -> dict[str, int]:
+        try:
+            values = self._reader()
+        except ResourceGuardStop as exc:
+            raise ResourceGuardStop(str(exc)) from exc
+        except Exception as exc:  # fail closed on any unexpected monitor error
+            raise ResourceGuardStop(f"monitoring failed: {type(exc).__name__}") from exc
+        for key in ("mem_available_bytes", "swap_used_bytes", "swap_out_bytes"):
+            value = values.get(key) if isinstance(values, dict) else None
+            if type(value) is not int or value < 0:
+                raise ResourceGuardStop(f"monitoring value invalid: {key}")
+        return values
+
+    def _fail(self, reason: str) -> None:
+        with self._lock:
+            if self._stop_reason is None:
+                self._stop_reason = reason
+        raise ResourceGuardStop(self._stop_reason)
+
+    @property
+    def stop_reason(self) -> str | None:
+        return self._stop_reason
+
+    def observation(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._observed,
+                "stop_reason": self._stop_reason,
+                "counter_scope": "host",
+                "baseline_reset_during_run": False,
+            }
+
+    def sample(self) -> None:
+        with self._sample_lock:
+            with self._lock:
+                reason = self._stop_reason
+            if reason is not None:
+                raise ResourceGuardStop(reason)
+            try:
+                current = self._read()
+            except ResourceGuardStop as exc:
+                self._fail(str(exc))
+            self._judge(current)
+
+    def _judge(self, current: dict[str, int]) -> None:
+        """Compare one observation with the fixed baselines. Caller holds _sample_lock."""
+        growth = current["swap_used_bytes"] - self._initial_swap_used
+        cumulative_out = current["swap_out_bytes"] - self._initial_swap_out
+        with self._lock:
+            self._observed["samples"] += 1
+            self._observed["min_mem_available_bytes"] = min(
+                self._observed["min_mem_available_bytes"], current["mem_available_bytes"])
+            self._observed["max_swap_growth_bytes"] = max(
+                self._observed["max_swap_growth_bytes"], growth)
+            self._observed["max_cumulative_swap_out_bytes"] = max(
+                self._observed["max_cumulative_swap_out_bytes"], cumulative_out)
+        if current["mem_available_bytes"] < self._minimum:
+            self._fail("MemAvailable fell below the 8 GiB safety threshold")
+        if current["swap_out_bytes"] < self._last_swap_out:
+            self._fail("swap-out counter moved backwards")
+        self._last_swap_out = current["swap_out_bytes"]
+        if growth >= self._max_growth:
+            self._fail("Swap use grew by 256 MiB or more since the measurement baseline")
+        if cumulative_out >= self._max_swap_out:
+            self._fail("cumulative Swap Out reached 256 MiB since the measurement baseline")
+
+    def _run_sampler(self, interval: float) -> None:
+        while not self._closed.wait(interval):
+            try:
+                self.sample()
+            except ResourceGuardStop:
+                return
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5)
+
+    def __call__(self) -> None:
+        self.sample()
 
 
 def _model_failure(status: str, reason: str, model_id: str) -> dict[str, Any]:
@@ -1414,6 +1680,20 @@ def run_reranking(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
+    guards: list[EmbeddingResourceGuard] = []
+    try:
+        result = _run_embedding(config, guards)
+        for guard in guards:
+            guard.close()
+        if guards:
+            result["resource_observation"] = guards[0].observation()
+        return result
+    finally:
+        for guard in guards:
+            guard.close()
+
+
+def _run_embedding(config: dict[str, Any], guards: list[EmbeddingResourceGuard]) -> dict[str, Any]:
     missing = _fixed_assets_status(config)
     embed_models = [
         model for model in config["models"]
@@ -1438,19 +1718,26 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
             model["id"]: _model_failure("BLOCKED", reason, model["id"])
             for model in embed_models
         }, reason)
-    manifest_path = _asset_root() / corpus_config["manifest_path"]
+    corpus_root = _corpus_root()
+    manifest_path = corpus_root / corpus_config["manifest_path"]
+    chunks_path = corpus_root / corpus_config["chunks_path"]
     try:
         raw_manifest = benchmark_tools.parse_strict_json(manifest_path.read_text(encoding="utf-8"))
-        if raw_manifest.get("manifest_sha256") != corpus_config["manifest_sha256"]:
-            raise ValueError("registered corpus manifest identity mismatch")
-        from real_search.benchmark import load_cases, source_reader, verify_repo
+        from real_search.benchmark import load_cases, verify_repo
 
-        verify_repo(Path(repo_value).expanduser().resolve(strict=True), NEXUS_SOURCE_REVISION)
-        read_source = source_reader(Path(repo_value).expanduser().resolve(strict=True), NEXUS_SOURCE_REVISION)
-        corpus = validate_corpus_manifest(
+        nexus_root = Path(repo_value).expanduser().resolve(strict=True)
+        verify_repo(nexus_root, NEXUS_SOURCE_REVISION)
+        rows, chunks_sha256 = corpus_manifest.load_chunk_rows(
+            chunks_path, nexus_root=str(nexus_root),
+        )
+        if chunks_sha256 != corpus_config["chunks_sha256"]:
+            raise ValueError("registered corpus capture identity mismatch")
+        corpus = corpus_manifest.validate_corpus_manifest_v2(
             raw_manifest,
             source_revision=NEXUS_SOURCE_REVISION,
-            source_loader=read_source,
+            rows=rows,
+            chunk_source_sha256=chunks_sha256,
+            expected_manifest_sha256=corpus_config["manifest_sha256"],
         )
         cases = load_cases()["cases"]
         _, workload = load_fixed_workload(Path(repo_value), config)
@@ -1461,11 +1748,13 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
             for model in embed_models
         }, reason)
     conditions = config["policy"]["embedding"]
+    suite_deadline = time.monotonic() + conditions["total_deadline_seconds"]
     model_results = {}
     approved = [model for model in embed_models if model["approved"]]
     if approved:
         try:
-            resource_check = _resource_guard()
+            resource_check = EmbeddingResourceGuard()
+            guards.append(resource_check)
         except ResourceGuardStop as exc:
             stopped_models = {
                 model["id"]: _embedding_resource_block(
@@ -1513,14 +1802,19 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
                 "http://127.0.0.1:11434",
                 conditions["request_timeout_seconds"],
             )
-            digest, runtime = client.verify_identity({
-                "tag": model["tag"],
-                "digest": model["digest"],
-            }, deadline=time.monotonic() + conditions["request_timeout_seconds"])
+            digest, runtime = verify_model_identity(
+                client,
+                model,
+                request_timeout_seconds=conditions["request_timeout_seconds"],
+                absolute_deadline=suite_deadline,
+            )
             embedding_start = time.monotonic()
+            model_deadline = min(
+                embedding_start + conditions["model_timeout_seconds"], suite_deadline,
+            )
 
             def embed_texts(texts: list[str], deadline: float) -> list[list[float]]:
-                if time.monotonic() > embedding_start + conditions["model_timeout_seconds"]:
+                if time.monotonic() > model_deadline:
                     raise TimeoutError("embedding model suite deadline exceeded")
                 return ollama_embed_texts(client, model, texts, deadline)
 
@@ -1531,8 +1825,11 @@ def run_embedding(config: dict[str, Any]) -> dict[str, Any]:
                 embed_texts,
                 capture_candidates=[entry["candidates"] for entry in workload],
                 request_timeout_seconds=conditions["request_timeout_seconds"],
-                model_timeout_seconds=conditions["model_timeout_seconds"],
+                model_timeout_seconds=max(model_deadline - embedding_start, 1e-3),
                 resource_check=resource_check,
+                batch_size=conditions["batch_size"],
+                progress=_embedding_progress,
+                deadline=model_deadline,
             )
             if result["execution_status"] == "SUCCESS":
                 result["model_identity"] = {
@@ -1722,7 +2019,7 @@ def run_retrieval_suite(
     *,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    registry = config or load_registry()
+    registry = config or load_registry(_registry_path())
     started = datetime.now(timezone.utc).isoformat()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-retrieval-" + uuid.uuid4().hex[:8]
     sub_suites: dict[str, dict[str, Any]] = {}

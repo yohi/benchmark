@@ -8,10 +8,12 @@
   "corpus": {
     "manifest_path": null,
     "manifest_sha256": null,
+    "chunks_path": null,
+    "chunks_sha256": null,
     "owner_approved_complete": false
   },
   "policy": {
-    "id": "issue-31-retrieval-v1",
+    "id": "issue-31-retrieval-v3",
     "reranking": {
       "case_count": 30,
       "candidate_limit": 20,
@@ -26,8 +28,20 @@
     "embedding": {
       "case_count": 30,
       "request_timeout_seconds": 120,
-      "model_timeout_seconds": 3600,
-      "minimum_hit_at_20": "maintain-bge-m3"
+      "model_timeout_seconds": 10800,
+      "total_deadline_seconds": 21600,
+      "batch_size": 8,
+      "minimum_hit_at_20": "maintain-bge-m3",
+      "resource_guard": {
+        "scope": "embedding",
+        "minimum_mem_available_bytes": 8589934592,
+        "maximum_swap_growth_bytes": 268435456,
+        "maximum_cumulative_swap_out_bytes": 268435456,
+        "swap_counter_scope": "host",
+        "baseline_reset_during_run": false,
+        "monitoring_failure_policy": "fail_closed",
+        "sample_interval_seconds": 1.0
+      }
     }
   },
   "models": [
