@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,7 +14,10 @@ const guards = await import(resolve(here, '../../tools/embedding-corpus/capture-
 
 const { assertPinnedSha, byCodeUnit, createNewDirectory, openPinnedGit, resolveInside, writeNewFile } = guards;
 
-const scratch = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'capture-guards-'));
+// Private scratch space under the user's cache directory (not a shared temp directory).
+const cacheRoot = join(homedir(), '.cache', 'benchmark-capture-tests');
+mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+const scratch = mkdtempSync(join(cacheRoot, 'run-'));
 const git = (cwd: string, args: string[]) =>
   execFileSync('/usr/bin/git', [
     '-c', 'user.name=check', '-c', 'user.email=check@example.invalid', '-c', 'commit.gpgsign=false',
@@ -73,7 +76,8 @@ try {
 
   // --- Explicit code-unit order equals the default string sort ---------------------------
   const sample = ['b.ts', 'B.ts', 'a_b', 'a-b', 'a/b', 'ä.txt', 'a', 'aa', 'Z', '0'];
-  assert.deepEqual([...sample].sort(byCodeUnit), [...sample].sort());
+  const expected = ['0', 'B.ts', 'Z', 'a', 'a-b', 'a/b', 'a_b', 'aa', 'b.ts', 'ä.txt'];
+  assert.deepEqual([...sample].sort(byCodeUnit), expected);
 
   console.log('capture_guards_check: OK');
 } finally {

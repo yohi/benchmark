@@ -56,11 +56,12 @@ class AbsoluteDeadlineTests(unittest.TestCase):
             clock.now += 2.0  # each embedding call takes 2 s of fake time
             return [_vector(0) for _ in texts]
 
+        corpus = {"chunks": _chunks(cases)[:3], "manifest_sha256": "f" * 64}
         with self.assertRaises(TimeoutError):
             retrieval_benchmark.run_embedding_model(
                 MODEL,
                 cases,
-                {"chunks": _chunks(cases)[:3], "manifest_sha256": "f" * 64},
+                corpus,
                 embed_texts,
                 request_timeout_seconds=120,
                 model_timeout_seconds=1000,
@@ -81,11 +82,12 @@ class AbsoluteDeadlineTests(unittest.TestCase):
             calls.append(deadline)
             return [_vector(0) for _ in texts]
 
+        corpus = {"chunks": _chunks(cases)[:2], "manifest_sha256": "f" * 64}
         with self.assertRaises(TimeoutError):
             retrieval_benchmark.run_embedding_model(
                 MODEL,
                 cases,
-                {"chunks": _chunks(cases)[:2], "manifest_sha256": "f" * 64},
+                corpus,
                 embed_texts,
                 request_timeout_seconds=120,
                 model_timeout_seconds=10,
@@ -184,7 +186,7 @@ class OrderedConcurrentSamplingTests(unittest.TestCase):
         for thread in threads:
             thread.join(timeout=60)
         self.assertEqual(errors, [])
-        self.assertEqual(guard.stop_reason, None)
+        self.assertIsNone(guard.stop_reason)
         self.assertEqual(guard.observation()["samples"], 1 + 400)
 
     def test_real_backwards_counter_is_still_rejected(self):
