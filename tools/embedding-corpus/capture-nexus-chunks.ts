@@ -74,14 +74,23 @@ if (!isInside(outputRoot, outDir)) {
 }
 const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
 
-const git = (args: string[]): string =>
-  execFileSync(GIT_BINARY, ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 1 << 30 });
+// Each git invocation has a fixed argument list; only validated values (repo, sha, path
+// from ls-tree) are interpolated, and no caller-supplied argument list is forwarded.
+const GIT_OPTIONS = { encoding: 'utf8', maxBuffer: 1 << 30 } as const;
+const gitRevParseHead = (): string =>
+  execFileSync(GIT_BINARY, ['-C', repo, 'rev-parse', 'HEAD'], GIT_OPTIONS);
+const gitStatusPorcelain = (): string =>
+  execFileSync(GIT_BINARY, ['-C', repo, 'status', '--porcelain'], GIT_OPTIONS);
+const gitLsTreeNames = (): string =>
+  execFileSync(GIT_BINARY, ['-C', repo, 'ls-tree', '-r', '--name-only', '-z', sha], GIT_OPTIONS);
+const gitShowFile = (rel: string): string =>
+  execFileSync(GIT_BINARY, ['-C', repo, 'show', `${sha}:${rel}`], GIT_OPTIONS);
 
-const resolvedSha = git(['rev-parse', 'HEAD']).trim();
+const resolvedSha = gitRevParseHead().trim();
 if (resolvedSha !== sha) {
   throw new Error(`checkout HEAD ${resolvedSha} does not match pinned ${sha}`);
 }
-if (git(['status', '--porcelain']).trim() !== '') {
+if (gitStatusPorcelain().trim() !== '') {
   throw new Error('nexus checkout is not clean; refusing to capture');
 }
 
@@ -89,8 +98,12 @@ const ignorePaths = JSON.parse(readFileSync(ignoreFile, 'utf8')) as string[];
 const isIgnored = picomatch(normalizeIgnorePaths(ignorePaths), { windows: true });
 
 // Code-unit order (same ordering as the default sort) keeps the capture deterministic.
-const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-const trackedAll = git(['ls-tree', '-r', '--name-only', '-z', sha]).split('\0').filter(Boolean).sort(byCodeUnit);
+const byCodeUnit = (a: string, b: string): number => {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+};
+const trackedAll = gitLsTreeNames().split('\0').filter(Boolean).sort(byCodeUnit);
 const tracked = trackedAll.filter((p) => !isIgnored(p));
 const excludedByIgnore = trackedAll.filter((p) => isIgnored(p));
 
@@ -145,7 +158,7 @@ for (const rel of tracked) {
   const absPath = join(repo, rel);
   const loadContent = (p: string): Promise<string> => {
     if (p !== absPath) return Promise.reject(new Error(`unexpected content request: ${p}`));
-    return Promise.resolve(git(['show', `${sha}:${rel}`]));
+    return Promise.resolve(gitShowFile(rel));
   };
   const event = { type: 'added', filePath: absPath, detectedAt: new Date(0).toISOString() };
   const work = await readAndChunk(event, loadContent);
