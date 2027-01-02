@@ -64,8 +64,11 @@ def load_chunk_rows(path: Path, *, nexus_root: str) -> tuple[list[dict[str, Any]
     """Read the capture JSONL. Returns (rows with bodies, SHA-256 of the file bytes)."""
     raw = path.read_bytes()
     rows: list[dict[str, Any]] = []
-    for index, line in enumerate(raw.decode("utf-8").splitlines()):
-        if not line:
+    # Split on LF bytes only: str.splitlines() also breaks on U+2028, U+2029 and U+0085,
+    # which JSON permits unescaped inside string values.
+    for index, raw_line in enumerate(raw.split(b"\n")):
+        line = raw_line.decode("utf-8")
+        if not line.strip():
             continue
         row = json.loads(line)
         if not isinstance(row, dict):

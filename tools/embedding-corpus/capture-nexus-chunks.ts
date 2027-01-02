@@ -64,7 +64,7 @@ const repo = resolveInside(repoRootEnv, repoArg, 'nexusRepo');
 const sha = shaArg;
 const ignoreFile = resolveInside(process.cwd(), ignoreFileArg, 'ignorePathsJsonFile');
 // Validate the output target now (no writes) so a bad outDir fails before the capture runs.
-validateNewOutputTarget(outputRootEnv, outDirArg);
+validateNewOutputTarget(outputRootEnv, outDirArg, repo);
 
 const git = openPinnedGit(repo);
 const commit = git.headSha();
@@ -169,7 +169,7 @@ for (const rel of tracked) {
 // The checkout must still be the pinned, clean commit before anything is written.
 assertStillPinned();
 // The output directory must be new and verified under the approved root (no symlink escape).
-const outDir = createNewOutputDirectory(outputRootEnv, outDirArg);
+const outDir = createNewOutputDirectory(outputRootEnv, outDirArg, repo);
 const chunkLines = records.map((r) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
 writeNewFile(join(outDir, 'chunks.jsonl'), chunkLines.join('\n') + '\n');
 writeNewFile(join(outDir, 'files.jsonl'), files.map((f) => JSON.stringify(f)).join('\n') + '\n');

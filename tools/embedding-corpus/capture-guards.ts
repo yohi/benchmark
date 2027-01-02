@@ -96,8 +96,9 @@ export function openPinnedGit(repo: string): PinnedGit {
  * Residual: a symlink swapped in between this check and mkdir is not covered (no O_NOFOLLOW
  * mkdir in Node); the caller runs with an owner-owned output root.
  */
-export function validateNewOutputTarget(root: string, arg: string): string {
+export function validateNewOutputTarget(root: string, arg: string, forbiddenRoot: string): string {
   const realRoot = realpathSync(resolve(root));
+  const realForbidden = realpathSync(resolve(forbiddenRoot));
   const candidate = resolve(realRoot, arg);
   const parent = dirname(candidate);
   let realParent: string;
@@ -113,6 +114,10 @@ export function validateNewOutputTarget(root: string, arg: string): string {
   if (!isInside(realRoot, target)) {
     throw new Error(`outDir must resolve inside ${realRoot}`);
   }
+  // The output must never land in the Nexus checkout (it would dirty the pinned worktree).
+  if (target === realForbidden || isInside(realForbidden, target)) {
+    throw new Error(`outDir must not be inside the Nexus checkout: ${realForbidden}`);
+  }
   try {
     lstatSync(target);
     throw new Error(`output directory already exists; refusing to overwrite: ${target}`);
@@ -123,8 +128,8 @@ export function validateNewOutputTarget(root: string, arg: string): string {
 }
 
 /** Validate (no writes), then create the NEW output directory at the validated target. */
-export function createNewOutputDirectory(root: string, arg: string): string {
-  const target = validateNewOutputTarget(root, arg);
+export function createNewOutputDirectory(root: string, arg: string, forbiddenRoot: string): string {
+  const target = validateNewOutputTarget(root, arg, forbiddenRoot);
   mkdirSync(target, { recursive: false });
   return target;
 }

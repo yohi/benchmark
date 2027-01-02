@@ -140,6 +140,26 @@ class CorpusManifestV2Tests(unittest.TestCase):
             )
 
 
+class JsonlSplitTests(unittest.TestCase):
+    def test_unicode_line_separators_inside_a_record_do_not_split_it(self):
+        records = [
+            {"kind": "legacy", "path": "src/a.txt", "order": 0, "startLine": 1, "endLine": 1,
+             "id": f"{ROOT}/src/a.txt:1-1:x", "content": "left\u2028right\u2029end\u0085tail"},
+            {"kind": "legacy", "path": "src/a.txt", "order": 1, "startLine": 2, "endLine": 2,
+             "id": f"{ROOT}/src/a.txt:2-2:y", "content": "plain"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "chunks.jsonl")
+            path.write_bytes("".join(
+                json.dumps(record, ensure_ascii=False) + "\n" for record in records
+            ).encode("utf-8"))
+            rows, _ = corpus_manifest.load_chunk_rows(path, nexus_root=ROOT)
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["content"], records[0]["content"])
+        self.assertEqual(rows[1]["content"], "plain")
+
+
 class EmbeddingBatchTests(unittest.TestCase):
     def setUp(self):
         self.cases = [

@@ -87,28 +87,37 @@ try {
   const outside = join(scratch, 'outside');
   mkdirSync(outside);
 
-  const target = validateNewOutputTarget(root, 'capture-1');
+  const target = validateNewOutputTarget(root, 'capture-1', repo);
   assert.equal(target, join(resolve(root), 'capture-1'));
   assert.equal(existsSync(target), false, 'validation must not write');
-  assert.equal(createNewOutputDirectory(root, 'capture-1'), target);
+  assert.equal(createNewOutputDirectory(root, 'capture-1', repo), target);
   writeNewFile(join(target, 'chunks.jsonl'), 'first\n');
-  expectThrow(() => createNewOutputDirectory(root, 'capture-1'), /already exists/);
+  expectThrow(() => createNewOutputDirectory(root, 'capture-1', repo), /already exists/);
   expectThrow(() => writeNewFile(join(target, 'chunks.jsonl'), 'second\n'), /EEXIST/);
   assert.equal(readFileSync(join(target, 'chunks.jsonl'), 'utf8'), 'first\n', 'existing artifact untouched');
 
-  expectThrow(() => validateNewOutputTarget(root, '../escape'), /must resolve inside/);
-  expectThrow(() => validateNewOutputTarget(root, join(scratch, 'elsewhere')), /must resolve inside/);
-  expectThrow(() => validateNewOutputTarget(root, 'missing-parent/capture'), /cannot be verified/);
+  expectThrow(() => validateNewOutputTarget(root, '../escape', repo), /must resolve inside/);
+  expectThrow(() => validateNewOutputTarget(root, join(scratch, 'elsewhere'), repo), /must resolve inside/);
+  expectThrow(() => validateNewOutputTarget(root, 'missing-parent/capture', repo), /cannot be verified/);
 
   // A symlink parent that points outside the root must not be followed.
   symlinkSync(outside, join(root, 'link-out'));
-  expectThrow(() => validateNewOutputTarget(root, 'link-out/capture'), /must resolve inside/);
-  expectThrow(() => createNewOutputDirectory(root, 'link-out/capture'), /must resolve inside/);
+  expectThrow(() => validateNewOutputTarget(root, 'link-out/capture', repo), /must resolve inside/);
+  expectThrow(() => createNewOutputDirectory(root, 'link-out/capture', repo), /must resolve inside/);
   assert.equal(existsSync(join(outside, 'capture')), false, 'nothing written through the symlink');
+
+  // The output must never be inside the Nexus checkout, whether at start or at creation.
+  const insideRepo = join(repo, 'captures');
+  mkdirSync(insideRepo);
+  expectThrow(() => validateNewOutputTarget(insideRepo, 'capture-x', repo), /must not be inside/);
+  const rootInsideRepo = join(repo, 'out-in-repo');
+  mkdirSync(rootInsideRepo);
+  expectThrow(() => createNewOutputDirectory(rootInsideRepo, 'capture-y', repo), /must not be inside/);
+  assert.equal(existsSync(join(rootInsideRepo, 'capture-y')), false, 'nothing written inside the checkout');
 
   // A dangling symlink occupying the target name counts as existing.
   symlinkSync(join(scratch, 'nowhere'), join(root, 'dangling'));
-  expectThrow(() => createNewOutputDirectory(root, 'dangling'), /already exists/);
+  expectThrow(() => createNewOutputDirectory(root, 'dangling', repo), /already exists/);
 
   // resolveInside stays a strict containment check for existing paths.
   assert.equal(resolveInside(root, 'capture-1', 'outDir'), join(resolve(root), 'capture-1'));
